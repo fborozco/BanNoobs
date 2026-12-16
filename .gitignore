@@ -1,0 +1,15 @@
+# Datos personales locales (NUNCA subir a GitHub)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python / build / tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
+.venv/
+venv/

@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BanNoobs — Detector Local de Reincidentes LoL</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- BARRA SUPERIOR -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge">BN</div>
+        <div>
+          <h1>BanNoobs <span class="local-pill">100% LOCAL · OFFLINE</span></h1>
+          <p class="subtitle">Detector local de reincidentes y registro de reportes para League of Legends</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="rankBadgePill" class="rank-pill hidden"></div>
+        <div id="phaseStatusPill" class="phase-pill disconnected">
+          <span class="pulse-dot"></span>
+          <span id="phaseStatusText">Conectando con motor local...</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- BANNER DE ACTUALIZACIÓN DISPONIBLE -->
+    <section id="updateBanner" class="update-banner hidden">
+      <div class="alert-body">
+        <strong id="updateBannerText">✨ Nueva versión disponible</strong>
+      </div>
+      <button id="btnApplyUpdate" class="btn btn-gold" style="padding:5px 12px; font-size:12px;">⬇️ Actualizar ahora</button>
+      <button id="btnDismissUpdate" class="btn btn-ghost" style="padding:5px 10px; font-size:12px;">Luego</button>
+    </section>
+
+    <!-- BANNER DE ALERTA DE REINCIDENTE -->
+    <section id="alertBanner" class="alert-banner hidden">
+      <div class="alert-icon">⚠️</div>
+      <div class="alert-body">
+        <div id="alertTitle" class="alert-title"></div>
+        <div id="alertMessage" class="alert-message"></div>
+      </div>
+      <button id="btnDismissAlert" class="btn btn-ghost">Entendido</button>
+    </section>
+
+    <!-- NAVEGACIÓN Y MÉTRICAS RÁPIDAS -->
+    <div class="subbar">
+      <nav class="tabs">
+        <button class="tab active" data-tab="reported">🏠 Inicio (Reportados) <span id="badgeReportedCount" class="tab-badge">0</span></button>
+        <button class="tab" data-tab="live">🎮 Partida Actual / Post-Partida</button>
+        <button class="tab" data-tab="matches">📜 Historial de Partidas <span id="badgeMatchesCount" class="tab-badge">0</span></button>
+        <button class="tab" data-tab="analytics">📈 Horarios Tóxicos</button>
+        <button class="tab" data-tab="matchups">⚔️ Matchups y Bans</button>
+        <button class="tab" data-tab="settings">⚙️ Ajustes</button>
+      </nav>
+    </div>
+
+    <!-- CONTENIDO PRINCIPAL -->
+    <main class="content-area">
+      <!-- PESTAÑA 1 (HOME): JUGADORES REPORTADOS + GRÁFICA DE MOTIVOS -->
+      <section id="tab-reported" class="tab-panel active">
+        <div class="home-grid">
+          <div class="home-left">
+            <div class="panel-toolbar">
+              <input
+                type="text"
+                id="searchReportedInput"
+                class="search-input"
+                placeholder="🔎 Buscar jugador (reportados o de partidas pasadas) por Riot ID, campeón o motivo..."
+              />
+              <button id="btnAddManualPlayer" class="btn btn-gold">+ Agregar manual</button>
+            </div>
+            <div id="activeReasonFilterBar" class="filter-chip-bar hidden">
+              <span>Filtrando por motivo: <strong id="activeReasonFilterName"></strong></span>
+              <button type="button" id="btnClearReasonFilter" class="btn-link">Quitar filtro ✕</button>
+            </div>
+            <div id="reportedPlayersContainer" class="reported-list"></div>
+          </div>
+
+          <aside class="home-right">
+            <div class="stats-panel-card">
+              <div class="stats-panel-header">
+                <h3>📊 Motivos de Reporte</h3>
+                <span id="chartTotalBadge" class="tag tag-outline">0 registros</span>
+              </div>
+              <p class="muted-small" style="margin-bottom: 14px;">
+                Haz clic en cualquier motivo para filtrar la lista de jugadores.
+              </p>
+
+              <div id="reasonChartEmpty" class="chart-empty hidden">
+                Aún no hay reportes registrados para graficar.
+              </div>
+
+              <div id="reasonChartContent" class="hidden">
+                <div class="chart-svg-container">
+                  <svg id="reasonsDonutSvg" viewBox="0 0 380 240" class="pie-labeled-svg"></svg>
+                </div>
+
+                <div class="sanction-ratio-box">
+                  <div class="sanction-ratio-header">
+                    <span class="sev-summary-title" style="margin-bottom:0;">⚖️ Sancionados por Riot vs. Reportados</span>
+                    <strong id="sanctionRatioPct" class="sanction-pct-badge">0%</strong>
+                  </div>
+                  <div class="sanction-bar-track">
+                    <div id="sanctionBarFill" class="sanction-bar-fill" style="width: 0%;"></div>
+                  </div>
+                  <div class="sanction-contrast-grid">
+                    <div class="contrast-stat sanctioned">
+                      <span>Sancionados por Riot</span>
+                      <strong id="sanctionedPlayersCount">0</strong>
+                    </div>
+                    <div class="contrast-stat total">
+                      <span>Total reportados</span>
+                      <strong id="totalReportedContrast">0</strong>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TARJETA DE JUGADORES REINCIDENTES -->
+            <div class="stats-panel-card repeat-panel-card">
+              <div class="stats-panel-header">
+                <h3>🚨 Jugadores Reincidentes</h3>
+                <span id="repeatCardCountBadge" class="tag tag-loss">0</span>
+              </div>
+              <p class="muted-small" style="margin-bottom: 10px;">
+                Jugadores reportados 2 o más veces en distintas partidas.
+              </p>
+              <div id="repeatOffendersHomeList" class="repeat-home-list"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- PESTAÑA 2: EN VIVO / POST-PARTIDA -->
+      <section id="tab-live" class="tab-panel">
+        <div id="champSelectNotice" class="hidden">
+          <div class="match-header-card" style="margin-bottom:14px;">
+            <div>
+              <div class="match-meta-top">
+                <span class="tag tag-blue">Selección y Baneo</span>
+                <span id="csIntelRoleBadge" class="tag tag-outline">Todos los roles</span>
+              </div>
+              <h2 id="champSelectPhaseTitle">🛡️ Selección de Campeones</h2>
+            </div>
+          </div>
+
+          <!-- INTEL DE MATCHUPS Y BANS EN VIVO DURANTE SELECCIÓN -->
+          <div id="csIntelSection" class="cs-intel-section" style="margin-top:0;">
+            <div id="csLiveEnemyMatchups" class="offender-spotlight-list hidden"></div>
+            <div class="matchups-layout">
+              <div class="analytics-card" style="margin-bottom:0;">
+                <div class="stats-panel-header" style="margin-bottom:10px;">
+                  <h3 id="csIntelMatchupTitle">⚔️ Tus Matchups en este rol</h3>
+                </div>
+                <div id="csIntelMatchupsList" class="matchups-list"></div>
+              </div>
+              <div class="analytics-card" style="margin-bottom:0;">
+                <div class="stats-panel-header" style="margin-bottom:10px;">
+                  <h3 id="csIntelBansTitle">🚫 Bans del rival en tu rol</h3>
+                  <span id="csIntelBansBadge" class="tag tag-outline">0 partidas</span>
+                </div>
+                <div id="csIntelBansList" class="sched-bars-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="loadingWaitingNotice" class="empty-state hidden">
+          <div class="empty-icon">⏳</div>
+          <h2>Conectando con la Pantalla de Carga...</h2>
+          <p>
+            Esperando a que el juego exponga los <strong>Riot IDs reales</strong> de los 10 jugadores
+            (esto tarda solo unos segundos al iniciar la carga).
+          </p>
+        </div>
+
+        <div id="emptyLiveState" class="empty-state">
+          <div class="empty-icon">🛰️</div>
+          <h2>Esperando partida de League of Legends</h2>
+          <p>
+            Deja BanNoobs abierto mientras juegas. Cuando entres a la <strong>Pantalla de Carga</strong> o termines una partida,
+            aquí verás los 10 jugadores, alertas automáticas de reincidentes y botones de <strong>1 clic</strong> para guardar tu registro.
+          </p>
+          <div class="empty-actions">
+            <button class="btn btn-secondary" id="btnQuickManualReport">+ Registrar un jugador manualmente</button>
+          </div>
+        </div>
+
+        <div id="matchWorkspace" class="match-workspace hidden">
+          <div id="historicalViewBanner" class="filter-chip-bar hidden">
+            <span>📜 Estás revisando una partida del historial.</span>
+            <button type="button" id="btnReturnToLive" class="btn-link">← Volver a la fase / partida en vivo</button>
+          </div>
+          <!-- Encabezado de la partida mostrada -->
+          <div class="match-header-card">
+            <div>
+              <div class="match-meta-top">
+                <span id="matchQueueBadge" class="tag tag-blue">Clasificatoria</span>
+                <span id="matchPhaseBadge" class="tag tag-outline">En progreso</span>
+                <span id="matchResultBadge" class="tag hidden"></span>
+                <span id="matchGameIdText" class="mono-muted"></span>
+              </div>
+              <h2 id="matchHeadline">Partida detectada</h2>
+            </div>
+          </div>
+
+          <!-- Tarjetas detalladas si hay reincidentes en Pantalla de Carga / En Partida -->
+          <div id="repeatOffendersDetailBox" class="offender-spotlight-list hidden"></div>
+
+          <!-- Aviso limpio en Pantalla de Carga cuando ningún jugador tiene reportes previos -->
+          <div id="loadingCleanNotice" class="empty-state hidden" style="margin-top:12px; border-color: rgba(16,185,129,0.45);">
+            <div class="empty-icon">✅</div>
+            <h2>Partida limpia: sin jugadores reportados detectados</h2>
+            <p>
+              Ninguno de los otros 9 jugadores de esta partida tiene reportes previos en tu historial.
+              Al finalizar la partida aparecerán ambos equipos completos por si necesitas registrar a alguien.
+            </p>
+          </div>
+
+          <!-- Equipos lado a lado (Post-Partida / Historial) -->
+          <div id="matchTeamsGrid" class="teams-grid">
+            <div class="team-card ally-card">
+              <div class="team-card-header">
+                <h3>🟦 Tu Equipo</h3>
+                <span class="team-hint">Haz clic en "Reportar" para guardar el registro en la app</span>
+              </div>
+              <div id="allyTeamList" class="player-rows"></div>
+            </div>
+
+            <div class="team-card enemy-card">
+              <div class="team-card-header">
+                <h3>🟥 Equipo Enemigo</h3>
+                <span class="team-hint">También puedes registrar rivales tóxicos o trolls</span>
+              </div>
+              <div id="enemyTeamList" class="player-rows"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PESTAÑA 3: HISTORIAL DE PARTIDAS -->
+      <section id="tab-matches" class="tab-panel">
+        <div class="panel-toolbar">
+          <div>
+            <h3>Partidas registradas en tu laptop</h3>
+            <p class="muted-small">Haz clic en "Abrir en panel" para inspeccionar equipos o reportar a alguien de esa partida.</p>
+          </div>
+        </div>
+        <div id="matchesHistoryContainer" class="matches-list"></div>
+      </section>
+
+      <!-- PESTAÑA 4: HORARIOS TÓXICOS (MAPA DE CALOR) -->
+      <section id="tab-analytics" class="tab-panel">
+        <div class="panel-toolbar" style="flex-wrap:wrap;">
+          <div>
+            <h3>📈 Mapa de Calor: Días y Horas con más Jugadores Tóxicos</h3>
+            <p class="muted-small">Detecta en qué días y horarios te tocan más jugadores reportados para evitar esas franjas.</p>
+          </div>
+          <div class="metric-toggle-group" id="analyticsMetricToggle">
+            <button type="button" class="metric-btn active" data-metric="incidents">Total reportados</button>
+            <button type="button" class="metric-btn" data-metric="rate">Promedio por partida</button>
+          </div>
+        </div>
+
+        <div id="analyticsEmptyState" class="empty-state hidden">
+          <div class="empty-icon">📈</div>
+          <h2>Aún no hay suficientes registros</h2>
+          <p>Cuando registres reportes en tus partidas, aquí verás el mapa de calor por día de la semana y hora del día.</p>
+        </div>
+
+        <div id="analyticsContent" class="hidden">
+          <!-- Tarjetas de resumen rápido -->
+          <div class="analytics-kpi-grid">
+            <div class="kpi-card danger">
+              <span class="kpi-label">🔥 Peor hora para jugar</span>
+              <strong id="kpiWorstHour">—</strong>
+              <span id="kpiWorstHourSub" class="muted-small"></span>
+            </div>
+            <div class="kpi-card warn">
+              <span class="kpi-label">📅 Peor día de la semana</span>
+              <strong id="kpiWorstDay">—</strong>
+              <span id="kpiWorstDaySub" class="muted-small"></span>
+            </div>
+            <div class="kpi-card calm">
+              <span class="kpi-label">🟢 Franja más tranquila</span>
+              <strong id="kpiCalmestBlock">—</strong>
+              <span id="kpiCalmestBlockSub" class="muted-small"></span>
+            </div>
+          </div>
+
+          <!-- Heatmap 7 días x 24 horas -->
+          <div class="analytics-card">
+            <div class="stats-panel-header" style="margin-bottom:10px;">
+              <h3>🗓️ Mapa de Calor (Día × Hora)</h3>
+              <div class="heat-legend">
+                <span>Menos</span>
+                <span class="heat-swatch lvl-0"></span>
+                <span class="heat-swatch lvl-1"></span>
+                <span class="heat-swatch lvl-2"></span>
+                <span class="heat-swatch lvl-3"></span>
+                <span class="heat-swatch lvl-4"></span>
+                <span>Más tóxico</span>
+              </div>
+            </div>
+            <div id="toxicityHeatmapWrap" class="heatmap-scroll"></div>
+          </div>
+
+          <!-- Barras comparativas por Día y por Franja -->
+          <div class="analytics-bars-grid">
+            <div class="analytics-card">
+              <h3 style="margin-bottom:12px;">📅 Por Día de la Semana</h3>
+              <div id="dayBarsContainer" class="sched-bars-list"></div>
+            </div>
+            <div class="analytics-card">
+              <h3 style="margin-bottom:12px;">🕒 Por Franja Horaria</h3>
+              <div id="blockBarsContainer" class="sched-bars-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PESTAÑA 5: MATCHUPS Y BANS -->
+      <section id="tab-matchups" class="tab-panel">
+        <div class="panel-toolbar" style="flex-wrap:wrap;">
+          <div>
+            <h3>⚔️ Oponentes en tu Mismo Rol y Bans del Rival</h3>
+            <p class="muted-small">Elige el rol que estás jugando para ver qué campeones enfrentas más y qué banea el rival de ese rol.</p>
+          </div>
+          <div class="role-select-wrap">
+            <label for="matchupRoleSelect" class="muted-small" style="font-weight:700;">Rol:</label>
+            <select id="matchupRoleSelect" class="role-select">
+              <option value="TOP">TOP (Superior)</option>
+              <option value="JUNGLE">JUNGLE (Jungla)</option>
+              <option value="MIDDLE">MIDDLE (Central)</option>
+              <option value="BOTTOM">BOTTOM (Tirador)</option>
+              <option value="UTILITY">UTILITY (Soporte)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="matchupsEmptyState" class="empty-state hidden">
+          <div class="empty-icon">⚔️</div>
+          <h2>Aún no hay partidas suficientes con roles registrados</h2>
+          <p>Juega partidas con BanNoobs abierto para ver tus matchups en línea y los campeones más baneados.</p>
+        </div>
+
+        <div id="matchupsContent" class="hidden">
+          <div class="matchups-layout">
+            <div class="analytics-card">
+              <div class="stats-panel-header" style="margin-bottom:12px;">
+                <h3>⚔️ Campeones enfrentados en tu rol</h3>
+                <span id="matchupGamesCountBadge" class="tag tag-outline">0 partidas</span>
+              </div>
+              <div id="matchupsListContainer" class="matchups-list"></div>
+            </div>
+
+            <div class="matchups-bans-col">
+              <div class="analytics-card">
+                <div class="stats-panel-header" style="margin-bottom:10px;">
+                  <h3 id="matchupsBansTitle">🚫 Baneados por el rival en TOP</h3>
+                  <span id="bansMatchesBadge" class="tag tag-outline">0 partidas</span>
+                </div>
+                <div id="enemyBansContainer" class="sched-bars-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PESTAÑA 6: AJUSTES -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="settings-grid">
+          <div class="settings-card">
+            <h3>⚙️ Comportamiento automático</h3>
+            <label class="toggle-row">
+              <div>
+                <strong>Alerta sonora al detectar un reincidente en tu equipo</strong>
+                <p>Emite un aviso acústico apenas empieza la pantalla de carga si te toca alguien ya reportado.</p>
+              </div>
+              <input type="checkbox" id="chkSoundAlert" />
+            </label>
+
+            <label class="toggle-row">
+              <div>
+                <strong>Parpadear ícono en la barra de tareas de Windows</strong>
+                <p>Resalta la ventana de BanNoobs cuando detecta un jugador con historial.</p>
+              </div>
+              <input type="checkbox" id="chkFlashWindow" />
+            </label>
+
+            <label class="toggle-row">
+              <div>
+                <strong>Avisar también si el jugador reportado está en el equipo rival</strong>
+                <p>Muestra un aviso informativo cuando te enfrentas a alguien que habías reportado antes.</p>
+              </div>
+              <input type="checkbox" id="chkAlertEnemy" />
+            </label>
+          </div>
+
+          <div class="settings-card">
+            <h3>🔒 Privacidad, Vanguard y Almacenamiento Local</h3>
+            <ul class="info-list">
+              <li><strong>100% Offline:</strong> Ningún dato sale de tu laptop. No usa servidores externos ni internet.</li>
+              <li><strong>Compatible con Riot / Vanguard:</strong> Respeta el anonimato en Selección de Campeones y consulta únicamente las APIs locales oficiales del cliente (`127.0.0.1`) una vez revelados los nombres en Pantalla de Carga y Post-Partida.</li>
+              <li><strong>Rastreo anti-cambio de nombre:</strong> Guarda el identificador único (`PUUID`) además del `Riot ID#TAG`. Si un troll se cambia el nombre, BanNoobs lo reconoce igual y añade su alias anterior al reporte.</li>
+            </ul>
+            <div class="settings-actions" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+              <button id="btnCheckUpdates" class="btn btn-outline-gold">🔄 Buscar actualizaciones (<span id="appVersionLabel">v1.0.0</span>)</button>
+              <button id="btnCreateBackup" class="btn btn-gold">💾 Crear copia de seguridad (Backup)</button>
+              <button id="btnOpenDataFolder" class="btn btn-secondary">📂 Abrir carpeta de base de datos local</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL DE REPORTE EN 1 CLIC + COPIADO A RIOT -->
+  <div id="reportModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="modalTitle">Reportar jugador</h3>
+          <p id="modalSubtitle" class="muted-small"></p>
+        </div>
+        <button id="btnCloseReportModal" class="btn-icon">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="modalManualFields" class="form-row-2 hidden">
+          <div class="form-group">
+            <label>Riot ID del jugador (Nombre#TAG)</label>
+            <input type="text" id="inputManualRiotId" placeholder="Ej: TrollMid#LAN" />
+          </div>
+          <div class="form-group">
+            <label>Campeón y KDA (opcional)</label>
+            <div class="inline-2">
+              <input type="text" id="inputManualChampion" placeholder="Campeón (ej: Yasuo)" />
+              <input type="text" id="inputManualKda" placeholder="KDA (ej: 0/12/1)" />
+            </div>
+          </div>
+        </div>
+
+        <div id="modalPriorWarning" class="prior-warning-box hidden"></div>
+
+        <div class="form-group">
+          <label>¿Qué hizo en esta partida? (Marca con 1 clic uno o varios motivos)</label>
+          <div id="reasonChipsContainer" class="chips-grid"></div>
+        </div>
+
+        <div class="form-group">
+          <label>Gravedad</label>
+          <div class="severity-selector" id="severitySelector">
+            <button type="button" data-sev="1" class="sev-btn">Moderado</button>
+            <button type="button" data-sev="2" class="sev-btn active">Grave</button>
+            <button type="button" data-sev="3" class="sev-btn extreme">Extremo / Intencional</button>
+          </div>
+        </div>
+
+        <div class="modal-actions-row">
+          <button id="btnSaveAndCopyReport" class="btn btn-danger-glow">
+            💾 Guardar registro
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL DE SANCIÓN DE RIOT -->
+  <div id="sanctionModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 520px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="sanctionModalTitle">Sanción de Riot</h3>
+          <p id="sanctionModalSubtitle" class="muted-small">Indica el motivo que mostró la notificación de Riot</p>
+        </div>
+        <button id="btnCloseSanctionModal" class="btn-icon">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>Motivo indicado por Riot (1 clic)</label>
+          <div id="sanctionReasonChips" class="chips-grid"></div>
+        </div>
+        <div class="sanction-modal-actions">
+          <button type="button" id="btnSaveSanction" class="btn btn-gold" style="flex:1; justify-content:center;">
+            ⚖️ Marcar como sancionado por Riot
+          </button>
+          <button type="button" id="btnRemoveSanction" class="btn btn-secondary hidden">
+            Quitar marca
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
