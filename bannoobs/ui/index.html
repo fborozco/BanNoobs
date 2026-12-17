@@ -19,6 +19,13 @@
       </div>
 
       <div class="topbar-right">
+        <select id="regionSelect" class="region-select" title="Servidor de League of Legends (cambia automáticamente al iniciar sesión)">
+          <option value="NA1">🌎 NA (NA1)</option>
+          <option value="LA1">🌎 LAN (LA1)</option>
+          <option value="LA2">🌎 LAS (LA2)</option>
+          <option value="EUW1">🌎 EUW (EUW1)</option>
+          <option value="BR1">🌎 BR (BR1)</option>
+        </select>
         <div id="rankBadgePill" class="rank-pill hidden"></div>
         <div id="phaseStatusPill" class="phase-pill disconnected">
           <span class="pulse-dot"></span>
@@ -243,15 +250,62 @@
         </div>
       </section>
 
-      <!-- PESTAÑA 3: HISTORIAL DE PARTIDAS -->
+      <!-- PESTAÑA 3: HISTORIAL DE PARTIDAS + GRÁFICA DE LP -->
       <section id="tab-matches" class="tab-panel">
-        <div class="panel-toolbar">
-          <div>
-            <h3>Partidas registradas en tu laptop</h3>
-            <p class="muted-small">Haz clic en "Abrir en panel" para inspeccionar equipos o reportar a alguien de esa partida.</p>
+        <div class="matches-split-grid">
+          <div class="matches-left-col">
+            <div class="panel-toolbar" style="margin-bottom:10px;">
+              <div>
+                <h3>Partidas registradas en tu laptop</h3>
+                <p class="muted-small">Haz clic en "Abrir en panel" para inspeccionar equipos o reportar a alguien de esa partida.</p>
+              </div>
+            </div>
+            <div id="matchesHistoryContainer" class="matches-list"></div>
           </div>
+
+          <aside class="matches-right-col">
+            <div class="stats-panel-card lp-panel-card">
+              <div class="stats-panel-header">
+                <h3>📈 Progreso de LP y Tendencia</h3>
+                <span id="lpCurrentRankBadge" class="tag tag-outline">—</span>
+              </div>
+              <p class="muted-small" style="margin-bottom:10px;">
+                Evolución real de LP y proyección lineal a las próximas 5 partidas.
+              </p>
+
+              <div id="lpChartEmpty" class="chart-empty hidden">
+                Juega al menos 2 partidas clasificatorias con BanNoobs abierto para graficar tu curva de LP y tendencia.
+              </div>
+
+              <div id="lpChartContent" class="hidden">
+                <div class="lp-svg-wrap">
+                  <svg id="lpTrendSvg" viewBox="0 0 460 250" class="lp-trend-svg"></svg>
+                </div>
+
+                <div class="lp-kpi-grid">
+                  <div class="lp-kpi-box win">
+                    <span>Prom. Victoria</span>
+                    <strong id="lpAvgWin">—</strong>
+                  </div>
+                  <div class="lp-kpi-box loss">
+                    <span>Prom. Derrota</span>
+                    <strong id="lpAvgLoss">—</strong>
+                  </div>
+                  <div class="lp-kpi-box net">
+                    <span>Balance</span>
+                    <strong id="lpNetDelta">—</strong>
+                  </div>
+                </div>
+
+                <div id="lpForecastCard" class="lp-forecast-card">
+                  <span class="lp-forecast-label">Proyección en +5 partidas</span>
+                  <strong id="lpProjectedRank">—</strong>
+                  <span id="lpProjectedDelta" class="muted-small"></span>
+                </div>
+              </div>
+            </div>
+          </aside>
         </div>
-        <div id="matchesHistoryContainer" class="matches-list"></div>
       </section>
 
       <!-- PESTAÑA 4: HORARIOS TÓXICOS (MAPA DE CALOR) -->

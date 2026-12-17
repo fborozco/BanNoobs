@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -18,12 +19,24 @@ from .alerts import (
     play_repeat_offender_alert,
 )
 from .champions import get_champion_id_by_name
-from .db import BanNoobsDB
+from .db import BanNoobsDB, parse_rank_to_total_lp
 from .lcu import LocalLoLConnector
 from .updater import check_for_updates, download_and_schedule_replace
 
 WINDOW_TITLE = "BanNoobs — Detector Local de Reincidentes LoL"
 RIOT_SUPPORT_TICKET_URL = "https://support-leagueoflegends.riotgames.com/hc/es-419/requests/new"
+
+REGION_LABELS: dict[str, str] = {
+    "NA1": "NA (NA1)",
+    "LA1": "LAN (LA1)",
+    "LA2": "LAS (LA2)",
+    "EUW1": "EUW (EUW1)",
+    "EUN1": "EUNE (EUN1)",
+    "BR1": "BR (BR1)",
+    "OC1": "OCE (OC1)",
+    "JP1": "JP (JP1)",
+    "KR": "KR",
+}
 
 PHASE_LABELS: dict[str, str] = {
     "Disconnected": "Cliente LoL cerrado — Esperando",
@@ -45,14 +58,18 @@ PHASE_LABELS: dict[str, str] = {
 class AppEngine:
     """Coordina el monitoreo local de LoL y las alertas de reincidentes."""
 
-    def __init__(self, base_dir: Path) -> None:
+    def __init__(self, base_dir: Path, default_region: str = "NA1") -> None:
         self.base_dir = Path(base_dir)
         self.data_dir = self.base_dir / "data"
-        self.db = BanNoobsDB(self.data_dir / "bannoobs.db")
-        self.db.sanitize_placeholder_corruption()
-        self.lcu = LocalLoLConnector()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._migrate_root_dbs_to_default_region(default_region)
 
         self._lock = threading.RLock()
+        self._dbs: dict[str, BanNoobsDB] = {}
+        self.active_region: str = default_region
+        self.db: BanNoobsDB = self._get_or_open_db(default_region)
+        self.lcu = LocalLoLConnector()
+
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -60,6 +77,8 @@ class AppEngine:
         self.current_phase: str = "Disconnected"
         self.my_rank: str = ""
         self._last_rank_check: float = 0.0
+        self._last_region_check: float = 0.0
+        self._match_start_lp: int | None = None
         self._pending_ally_bans: list[str] = []
         self._pending_enemy_bans: list[str] = []
         self._pending_enemy_pick_to_ban: dict[str, str] = {}
@@ -72,6 +91,50 @@ class AppEngine:
         self._alerted_match_ids: set[int] = set()
         self._pending_alert_banner: dict[str, Any] | None = None
         self.update_info: dict[str, Any] = {"available": False, "current": __version__, "latest": __version__}
+
+    def _migrate_root_dbs_to_default_region(self, default_region: str) -> None:
+        """Mueve `data/reports.db` y `data/user.db` previos hacia `data/NA1/` para separarlos por servidor."""
+        target_dir = self.data_dir / default_region
+        root_reports = self.data_dir / "reports.db"
+        root_user = self.data_dir / "user.db"
+        root_legacy = self.data_dir / "bannoobs.db"
+
+        if (root_reports.is_file() or root_user.is_file() or root_legacy.is_file()) and not (target_dir / "reports.db").exists():
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for fname in ("reports.db", "reports.db-wal", "reports.db-shm", "user.db", "user.db-wal", "user.db-shm", "bannoobs.db"):
+                src = self.data_dir / fname
+                if src.is_file():
+                    try:
+                        shutil.move(str(src), str(target_dir / fname))
+                    except Exception:
+                        pass
+
+    def _get_or_open_db(self, region: str) -> BanNoobsDB:
+        reg = (region or "NA1").strip().upper()
+        if reg not in self._dbs:
+            reg_dir = self.data_dir / reg
+            db = BanNoobsDB(reg_dir)
+            db.sanitize_placeholder_corruption()
+            self._dbs[reg] = db
+        return self._dbs[reg]
+
+    def switch_region(self, region: str) -> dict[str, Any]:
+        """Cambia la base activa (`reports.db` + `user.db`) al servidor especificado."""
+        reg = (region or "NA1").strip().upper()
+        with self._lock:
+            if reg != self.active_region:
+                self.active_region = reg
+                self.db = self._get_or_open_db(reg)
+                self.current_match_id = None
+                self.live_match_id = None
+                self.manual_match_view = False
+                self._pending_alert_banner = None
+                self._alerted_match_ids.clear()
+                self._match_start_lp = None
+                self._last_rank_check = 0.0
+                if not self.client_connected:
+                    self.my_rank = ""
+        return self.get_live_state()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -121,6 +184,12 @@ class AppEngine:
             if phase != prev_phase and phase in ("ChampSelect", "GameStart", "InProgress", "EndOfGame"):
                 self.manual_match_view = False
 
+        if connected and (time.time() - self._last_region_check > 15.0):
+            detected_reg = self.lcu.get_region_code()
+            self._last_region_check = time.time()
+            if detected_reg and detected_reg != self.active_region:
+                self.switch_region(detected_reg)
+
         if connected and (time.time() - self._last_rank_check > 60.0 or not self.my_rank):
             rank_label = self.lcu.get_ranked_solo_label()
             self._last_rank_check = time.time()
@@ -132,6 +201,8 @@ class AppEngine:
             cs_data = self.lcu.fetch_champ_select()
             with self._lock:
                 self.champ_select_data = cs_data
+                if self.my_rank:
+                    self._match_start_lp = parse_rank_to_total_lp(self.my_rank)
                 if cs_data:
                     if cs_data.get("ally_bans"):
                         self._pending_ally_bans = list(cs_data["ally_bans"])
@@ -156,6 +227,8 @@ class AppEngine:
                     gid = self._active_temp_game_id
 
                 enemy_role_bans = self._resolve_enemy_role_bans(payload["players"])
+                if self._match_start_lp is None and self.my_rank:
+                    self._match_start_lp = parse_rank_to_total_lp(self.my_rank)
                 match = self.db.save_or_update_match(
                     game_id=gid,
                     players_payload=payload["players"],
@@ -168,6 +241,7 @@ class AppEngine:
                     enemy_bans=self._pending_enemy_bans or None,
                     enemy_role_bans=enemy_role_bans or None,
                     my_rank=self.my_rank,
+                    lp_before=self._match_start_lp,
                 )
                 if gid != self._active_temp_game_id:
                     self._active_temp_game_id = None
@@ -190,6 +264,17 @@ class AppEngine:
             eog = self.lcu.fetch_eog_stats()
             if eog and eog.get("players"):
                 gid = eog.get("game_id") or self._active_temp_game_id or f"eog-{int(time.time())}"
+                fresh_rank = self.lcu.get_ranked_solo_label() or self.my_rank
+                if fresh_rank:
+                    with self._lock:
+                        self.my_rank = fresh_rank
+                after_lp = parse_rank_to_total_lp(fresh_rank)
+                delta_lp = None
+                if self._match_start_lp is not None and after_lp is not None:
+                    diff = after_lp - self._match_start_lp
+                    if -65 <= diff <= 65 and diff != 0:
+                        delta_lp = diff
+
                 enemy_role_bans = self._resolve_enemy_role_bans(eog["players"])
                 match = self.db.save_or_update_match(
                     game_id=gid,
@@ -203,9 +288,28 @@ class AppEngine:
                     ally_bans=self._pending_ally_bans or None,
                     enemy_bans=self._pending_enemy_bans or None,
                     enemy_role_bans=enemy_role_bans or None,
-                    my_rank=self.my_rank,
+                    my_rank=fresh_rank,
+                    lp_before=self._match_start_lp,
+                    lp_after=after_lp,
+                    lp_delta=delta_lp,
                 )
+                mid = int(match["id"])
+                # Si Riot aún no actualizó el LP en el primer segundo de EndOfGame, reintentar tras 3.5s
+                if delta_lp is None and self._match_start_lp is not None:
+                    def _delayed_lp_refresh(target_mid: int) -> None:
+                        time.sleep(3.5)
+                        try:
+                            rk = self.lcu.get_ranked_solo_label()
+                            if rk:
+                                with self._lock:
+                                    self.my_rank = rk
+                                self.db.update_match_lp_after(target_mid, rk)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_delayed_lp_refresh, args=(mid,), daemon=True).start()
+
                 self._active_temp_game_id = None
+                self._match_start_lp = None
                 self._pending_ally_bans = []
                 self._pending_enemy_bans = []
                 self._pending_enemy_pick_to_ban = {}
@@ -294,6 +398,7 @@ class AppEngine:
             phase = self.current_phase
             connected = self.client_connected
             my_rank = self.my_rank
+            region = self.active_region
             mid = self.current_match_id
             alert_banner = self._pending_alert_banner
             cs_data = self.champ_select_data
@@ -307,6 +412,8 @@ class AppEngine:
             "client_connected": connected,
             "phase": phase,
             "phase_label": PHASE_LABELS.get(phase, phase),
+            "region": region,
+            "region_label": REGION_LABELS.get(region, region),
             "my_rank": my_rank,
             "version": __version__,
             "update_info": update_info,
@@ -333,6 +440,9 @@ class DesktopAPI:
     def get_live_state(self) -> dict[str, Any]:
         return self._engine.get_live_state()
 
+    def switch_region(self, region: str) -> dict[str, Any]:
+        return self._engine.switch_region(region)
+
     def dismiss_alert(self) -> bool:
         return self._engine.dismiss_alert_banner()
 
@@ -350,6 +460,9 @@ class DesktopAPI:
 
     def get_matchup_and_ban_stats(self, role_filter: str = "") -> dict[str, Any]:
         return self._engine.db.get_matchup_and_ban_stats(role_filter=role_filter)
+
+    def get_lp_progression_stats(self) -> dict[str, Any]:
+        return self._engine.db.get_lp_progression_stats(limit=30)
 
     def get_champion_icons(self, names: list[str]) -> dict[str, str]:
         """Devuelve un mapa {nombre_campeon: data_url_png} usando caché local en data/champ_icons/ (100% offline)."""
@@ -540,14 +653,21 @@ class DesktopAPI:
             return True
 
     def create_backup(self, open_in_explorer: bool = True) -> dict[str, Any]:
-        """Genera un backup seguro de bannoobs.db en data/backups/."""
-        out_path = self._engine.db.create_backup(self._engine.data_dir / "backups")
-        if open_in_explorer:
+        """Genera copias de seguridad seguras de reports.db y user.db del servidor activo."""
+        bkp_dir = self._engine.data_dir / "backups" / self._engine.active_region
+        out_paths = self._engine.db.create_backup(bkp_dir)
+        first = out_paths[0] if out_paths else None
+        if open_in_explorer and first:
             try:
-                subprocess.Popen(["explorer", "/select,", str(out_path)])
+                subprocess.Popen(["explorer", "/select,", str(first)])
             except Exception:
                 pass
-        return {"ok": True, "path": str(out_path), "filename": out_path.name}
+        return {
+            "ok": bool(out_paths),
+            "path": str(first) if first else "",
+            "paths": [str(p) for p in out_paths],
+            "filename": " + ".join(p.name for p in out_paths),
+        }
 
     def check_updates(self) -> dict[str, Any]:
         info = check_for_updates(__version__)

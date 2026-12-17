@@ -1,13 +1,80 @@
-"""Capa de persistencia SQLite 100% local para BanNoobs."""
+"""Capa de persistencia SQLite 100% local separada en dos bases:
+- `reports.db`: Toda la información de jugadores reportados, incidentes, sanciones de Riot y alertas.
+- `user.db`: Historial de partidas del usuario, LP, matchups, bans, jugadores encontrados y ajustes.
+"""
 
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+
+_TIER_BASE_LP: dict[str, int] = {
+    "hierro": 0, "iron": 0,
+    "bronce": 400, "bronze": 400,
+    "plata": 800, "silver": 800,
+    "oro": 1200, "gold": 1200,
+    "platino": 1600, "platinum": 1600,
+    "esmeralda": 2000, "emerald": 2000,
+    "diamante": 2400, "diamond": 2400,
+    "maestro": 2800, "master": 2800,
+    "gran maestro": 2800, "grandmaster": 2800,
+    "retador": 2800, "challenger": 2800,
+}
+
+_DIV_OFFSET_LP: dict[str, int] = {"IV": 0, "III": 100, "II": 200, "I": 300}
+_BASE_TO_TIER_ES: list[tuple[int, str]] = [
+    (2800, "Maestro"),
+    (2400, "Diamante"),
+    (2000, "Esmeralda"),
+    (1600, "Platino"),
+    (1200, "Oro"),
+    (800, "Plata"),
+    (400, "Bronce"),
+    (0, "Hierro"),
+]
+_OFFSET_TO_DIV: dict[int, str] = {0: "IV", 100: "III", 200: "II", 300: "I"}
+
+
+def parse_rank_to_total_lp(rank_str: str | None) -> int | None:
+    """Convierte 'Bronce III · 6 LP' en una escala numérica continua de LP para graficar y restar deltas."""
+    if not rank_str:
+        return None
+    s = str(rank_str).strip()
+    m = re.match(r"^([A-Za-zÁÉÍÓÚáéíóúñÑ ]+?)(?:\s+(IV|III|II|I))?\s*·\s*(-?\d+)\s*LP$", s, re.IGNORECASE)
+    if not m:
+        return None
+    tier_key = m.group(1).strip().lower()
+    div_key = (m.group(2) or "").upper()
+    lp = int(m.group(3))
+    if tier_key not in _TIER_BASE_LP:
+        return None
+    base = _TIER_BASE_LP[tier_key]
+    if base >= 2800:
+        return base + lp
+    return base + _DIV_OFFSET_LP.get(div_key, 0) + lp
+
+
+def format_total_lp_to_rank(total_lp: int) -> str:
+    """Convierte un valor continuo de LP de vuelta a 'Bronce III · 15 LP'."""
+    val = max(0, int(round(total_lp)))
+    for base, name in _BASE_TO_TIER_ES:
+        if val >= base:
+            rem = val - base
+            if base >= 2800:
+                return f"{name} · {rem} LP"
+            div_off = (rem // 100) * 100
+            div_off = min(300, max(0, div_off))
+            lp = rem - div_off
+            return f"{name} {_OFFSET_TO_DIV[div_off]} · {lp} LP"
+    return f"Hierro IV · {val} LP"
 
 
 PLACEHOLDER_RIOT_IDS: set[str] = {
@@ -51,22 +118,109 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 class BanNoobsDB:
-    """Base de datos SQLite local para jugadores, partidas, capturas y reportes."""
+    """
+    Gestor local de dos bases SQLite enlazadas vía ATTACH:
+    - `user_db_path` (`data/user.db`): partidas, participantes, LP, matchups, bans, ajustes.
+    - `reports_db_path` (`data/reports.db`): jugadores reportados, incidentes, sanciones de Riot y alertas.
+    """
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path_or_dir: Path, reports_db_path: Path | None = None) -> None:
+        p = Path(path_or_dir)
+        if reports_db_path is not None:
+            self.user_db_path = p
+            self.reports_db_path = Path(reports_db_path)
+            self.data_dir = self.user_db_path.parent
+            legacy_path = self.data_dir / "bannoobs.db"
+        elif p.suffix.lower() == ".db":
+            self.data_dir = p.parent
+            if p.stem.lower() == "bannoobs":
+                self.user_db_path = self.data_dir / "user.db"
+                self.reports_db_path = self.data_dir / "reports.db"
+                legacy_path = p
+            else:
+                self.user_db_path = self.data_dir / f"{p.stem}_user.db"
+                self.reports_db_path = self.data_dir / f"{p.stem}_reports.db"
+                legacy_path = p
+        else:
+            self.data_dir = p
+            self.user_db_path = self.data_dir / "user.db"
+            self.reports_db_path = self.data_dir / "reports.db"
+            legacy_path = self.data_dir / "bannoobs.db"
+
+        # Alias para compatibilidad
+        self.db_path = self.user_db_path
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._init_schema()
+        self._maybe_migrate_legacy_db(legacy_path)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.user_db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
-        return conn
+        rep_escaped = str(self.reports_db_path).replace("'", "''")
+        conn.execute(f"ATTACH DATABASE '{rep_escaped}' AS rep;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
+        # Asegurar modo WAL en reports.db también
+        rep_init = sqlite3.connect(str(self.reports_db_path), timeout=15.0)
+        try:
+            rep_init.execute("PRAGMA journal_mode = WAL;")
+            rep_init.execute("PRAGMA foreign_keys = ON;")
+            rep_init.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS reported_players (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    puuid TEXT UNIQUE,
+                    riot_id TEXT NOT NULL,
+                    riot_id_norm TEXT NOT NULL,
+                    summoner_name TEXT DEFAULT '',
+                    previous_names TEXT NOT NULL DEFAULT '[]',
+                    watch_status TEXT NOT NULL DEFAULT 'reported',
+                    notes TEXT NOT NULL DEFAULT '',
+                    riot_sanctioned INTEGER NOT NULL DEFAULT 0,
+                    riot_sanction_reason TEXT NOT NULL DEFAULT '',
+                    riot_sanctioned_at TEXT NOT NULL DEFAULT '',
+                    alert_muted INTEGER NOT NULL DEFAULT 0,
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rep_players_riot_norm ON reported_players(riot_id_norm);
+
+                CREATE TABLE IF NOT EXISTS incidents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    player_id INTEGER NOT NULL REFERENCES reported_players(id) ON DELETE CASCADE,
+                    match_id INTEGER,
+                    game_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    team TEXT NOT NULL DEFAULT 'ALLY',
+                    champion TEXT NOT NULL DEFAULT '',
+                    kda_text TEXT NOT NULL DEFAULT '',
+                    categories TEXT NOT NULL DEFAULT '[]',
+                    severity INTEGER NOT NULL DEFAULT 2,
+                    minute_ref TEXT NOT NULL DEFAULT '',
+                    details TEXT NOT NULL DEFAULT '',
+                    screenshot_path TEXT NOT NULL DEFAULT '',
+                    is_demo INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_rep_incidents_player ON incidents(player_id);
+                """
+            )
+            rep_init.commit()
+        finally:
+            rep_init.close()
+
         with self._lock, self._connect() as conn:
             conn.executescript(
                 """
@@ -77,8 +231,6 @@ class BanNoobsDB:
                     riot_id_norm TEXT NOT NULL,
                     summoner_name TEXT DEFAULT '',
                     previous_names TEXT NOT NULL DEFAULT '[]',
-                    watch_status TEXT NOT NULL DEFAULT 'neutral',
-                    notes TEXT NOT NULL DEFAULT '',
                     is_demo INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -99,7 +251,14 @@ class BanNoobsDB:
                     win INTEGER,
                     loading_screenshot TEXT NOT NULL DEFAULT '',
                     postgame_screenshot TEXT NOT NULL DEFAULT '',
-                    is_demo INTEGER NOT NULL DEFAULT 0
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    ally_bans TEXT NOT NULL DEFAULT '[]',
+                    enemy_bans TEXT NOT NULL DEFAULT '[]',
+                    enemy_role_bans TEXT NOT NULL DEFAULT '{}',
+                    my_rank TEXT NOT NULL DEFAULT '',
+                    lp_before INTEGER,
+                    lp_after INTEGER,
+                    lp_delta INTEGER
                 );
 
                 CREATE TABLE IF NOT EXISTS match_players (
@@ -119,24 +278,6 @@ class BanNoobsDB:
                     UNIQUE(match_id, player_id)
                 );
 
-                CREATE TABLE IF NOT EXISTS incidents (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
-                    match_id INTEGER REFERENCES matches(id) ON DELETE SET NULL,
-                    game_id TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    team TEXT NOT NULL DEFAULT 'ALLY',
-                    champion TEXT NOT NULL DEFAULT '',
-                    kda_text TEXT NOT NULL DEFAULT '',
-                    categories TEXT NOT NULL DEFAULT '[]',
-                    severity INTEGER NOT NULL DEFAULT 2,
-                    minute_ref TEXT NOT NULL DEFAULT '',
-                    details TEXT NOT NULL DEFAULT '',
-                    screenshot_path TEXT NOT NULL DEFAULT '',
-                    is_demo INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE INDEX IF NOT EXISTS idx_incidents_player ON incidents(player_id);
-
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -149,29 +290,162 @@ class BanNoobsDB:
                     (k, json.dumps(v)),
                 )
 
-            # Migración segura para seguimiento de sanciones de Riot y silencio de alertas
-            p_cols = {r["name"] for r in conn.execute("PRAGMA table_info(players)").fetchall()}
-            if "riot_sanctioned" not in p_cols:
-                conn.execute("ALTER TABLE players ADD COLUMN riot_sanctioned INTEGER NOT NULL DEFAULT 0")
-            if "riot_sanction_reason" not in p_cols:
-                conn.execute("ALTER TABLE players ADD COLUMN riot_sanction_reason TEXT NOT NULL DEFAULT ''")
-            if "riot_sanctioned_at" not in p_cols:
-                conn.execute("ALTER TABLE players ADD COLUMN riot_sanctioned_at TEXT NOT NULL DEFAULT ''")
-            if "alert_muted" not in p_cols:
-                conn.execute("ALTER TABLE players ADD COLUMN alert_muted INTEGER NOT NULL DEFAULT 0")
+    def _maybe_migrate_legacy_db(self, legacy_path: Path) -> None:
+        """Migra automáticamente el archivo monolítico `bannoobs.db` a `user.db` + `reports.db` sin perder datos."""
+        if not legacy_path.is_file() or legacy_path in (self.user_db_path, self.reports_db_path):
+            return
 
-            # Migración segura para bans y liga en matches
-            m_cols = {r["name"] for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
-            if "ally_bans" not in m_cols:
-                conn.execute("ALTER TABLE matches ADD COLUMN ally_bans TEXT NOT NULL DEFAULT '[]'")
-            if "enemy_bans" not in m_cols:
-                conn.execute("ALTER TABLE matches ADD COLUMN enemy_bans TEXT NOT NULL DEFAULT '[]'")
-            if "my_rank" not in m_cols:
-                conn.execute("ALTER TABLE matches ADD COLUMN my_rank TEXT NOT NULL DEFAULT ''")
-            if "enemy_role_bans" not in m_cols:
-                conn.execute("ALTER TABLE matches ADD COLUMN enemy_role_bans TEXT NOT NULL DEFAULT '{}'")
+        with self._lock, self._connect() as conn:
+            has_user_data = conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0] > 0
+            has_rep_data = conn.execute("SELECT COUNT(*) FROM rep.incidents").fetchone()[0] > 0
+            if has_user_data or has_rep_data:
+                return
 
-    # -------------------- SETTINGS --------------------
+            leg = sqlite3.connect(str(legacy_path), timeout=15.0)
+            leg.row_factory = sqlite3.Row
+            try:
+                tables = {r["name"] for r in leg.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "players" not in tables:
+                    return
+
+                # 1. Migrar tablas de usuario -> user.db
+                for r in leg.execute("SELECT * FROM players").fetchall():
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO players (
+                            id, puuid, riot_id, riot_id_norm, summoner_name,
+                            previous_names, is_demo, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            r["id"], r["puuid"], r["riot_id"], r["riot_id_norm"],
+                            r["summoner_name"], r["previous_names"], r["is_demo"],
+                            r["created_at"], r["updated_at"],
+                        ),
+                    )
+
+                if "matches" in tables:
+                    m_cols = {c["name"] for c in leg.execute("PRAGMA table_info(matches)").fetchall()}
+                    for m in leg.execute("SELECT * FROM matches").fetchall():
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO matches (
+                                id, game_id, queue_name, game_mode, phase_recorded, started_at, ended_at,
+                                duration_sec, my_riot_id, my_champion, win, loading_screenshot,
+                                postgame_screenshot, is_demo, ally_bans, enemy_bans, enemy_role_bans,
+                                my_rank, lp_before, lp_after, lp_delta
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                m["id"], m["game_id"], m["queue_name"], m["game_mode"], m["phase_recorded"],
+                                m["started_at"], m["ended_at"], m["duration_sec"], m["my_riot_id"],
+                                m["my_champion"], m["win"], m["loading_screenshot"], m["postgame_screenshot"],
+                                m["is_demo"],
+                                m["ally_bans"] if "ally_bans" in m_cols else "[]",
+                                m["enemy_bans"] if "enemy_bans" in m_cols else "[]",
+                                m["enemy_role_bans"] if "enemy_role_bans" in m_cols else "{}",
+                                m["my_rank"] if "my_rank" in m_cols else "",
+                                m["lp_before"] if "lp_before" in m_cols else None,
+                                m["lp_after"] if "lp_after" in m_cols else None,
+                                m["lp_delta"] if "lp_delta" in m_cols else None,
+                            ),
+                        )
+
+                if "match_players" in tables:
+                    for mp in leg.execute("SELECT * FROM match_players").fetchall():
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO match_players (
+                                id, match_id, player_id, team, is_me, champion, position,
+                                kills, deaths, assists, cs, gold, damage_dealt
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                mp["id"], mp["match_id"], mp["player_id"], mp["team"], mp["is_me"],
+                                mp["champion"], mp["position"], mp["kills"], mp["deaths"],
+                                mp["assists"], mp["cs"], mp["gold"], mp["damage_dealt"],
+                            ),
+                        )
+
+                if "settings" in tables:
+                    for s in leg.execute("SELECT key, value FROM settings").fetchall():
+                        if s["key"] in DEFAULT_SETTINGS:
+                            conn.execute(
+                                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                (s["key"], s["value"]),
+                            )
+
+                # 2. Migrar jugadores reportados/sancionados e incidentes -> reports.db
+                p_cols = {c["name"] for c in leg.execute("PRAGMA table_info(players)").fetchall()}
+                rep_rows = leg.execute(
+                    f"""
+                    SELECT DISTINCT p.*
+                    FROM players p
+                    LEFT JOIN incidents i ON i.player_id = p.id
+                    WHERE i.id IS NOT NULL
+                       OR p.watch_status IN ('reported', 'watch')
+                       {"OR p.riot_sanctioned = 1" if "riot_sanctioned" in p_cols else ""}
+                    """
+                ).fetchall()
+                for r in rep_rows:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO rep.reported_players (
+                            id, puuid, riot_id, riot_id_norm, summoner_name, previous_names,
+                            watch_status, notes, riot_sanctioned, riot_sanction_reason,
+                            riot_sanctioned_at, alert_muted, is_demo, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            r["id"], r["puuid"], r["riot_id"], r["riot_id_norm"],
+                            r["summoner_name"], r["previous_names"], r["watch_status"],
+                            r["notes"] if "notes" in p_cols else "",
+                            r["riot_sanctioned"] if "riot_sanctioned" in p_cols else 0,
+                            r["riot_sanction_reason"] if "riot_sanction_reason" in p_cols else "",
+                            r["riot_sanctioned_at"] if "riot_sanctioned_at" in p_cols else "",
+                            r["alert_muted"] if "alert_muted" in p_cols else 0,
+                            r["is_demo"], r["created_at"], r["updated_at"],
+                        ),
+                    )
+
+                if "incidents" in tables:
+                    for inc in leg.execute("SELECT * FROM incidents").fetchall():
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO rep.incidents (
+                                id, player_id, match_id, game_id, created_at, team, champion,
+                                kda_text, categories, severity, minute_ref, details,
+                                screenshot_path, is_demo
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                inc["id"], inc["player_id"], inc["match_id"], inc["game_id"],
+                                inc["created_at"], inc["team"], inc["champion"], inc["kda_text"],
+                                inc["categories"], inc["severity"], inc["minute_ref"],
+                                inc["details"], inc["screenshot_path"], inc["is_demo"],
+                            ),
+                        )
+            finally:
+                leg.close()
+
+        # Archivar bannoobs.db legado en data/backups/ para mantener data/ limpio con solo user.db y reports.db
+        try:
+            bkp_dir = self.data_dir / "backups"
+            bkp_dir.mkdir(parents=True, exist_ok=True)
+            archived = bkp_dir / "bannoobs_legacy_migrated.db"
+            if not archived.exists():
+                shutil.move(str(legacy_path), str(archived))
+            else:
+                legacy_path.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                side = Path(str(legacy_path) + suffix)
+                if side.exists():
+                    side.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # -------------------- SETTINGS (user.db) --------------------
 
     def get_settings(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
@@ -195,16 +469,19 @@ class BanNoobsDB:
                     )
         return self.get_settings()
 
-    # -------------------- PLAYERS --------------------
+    # -------------------- HELPERS DE IDENTIDAD EN AMBAS BASES --------------------
 
-    def upsert_player(
+    def _upsert_table_player_conn(
         self,
+        conn: sqlite3.Connection,
+        table: str,
         riot_id: str,
         puuid: str | None = None,
         summoner_name: str = "",
         is_demo: bool = False,
-    ) -> dict[str, Any]:
-        """Inserta o actualiza un jugador, fusionando por PUUID y rastreando cambios de Riot ID reales."""
+        default_watch_status: str | None = None,
+    ) -> int:
+        """Upsert genérico con protección de identidad por PUUID para `players` (user.db) o `rep.reported_players` (reports.db)."""
         raw_riot = (riot_id or summoner_name or "").strip()
         is_placeholder = is_placeholder_riot_id(raw_riot)
         clean_riot_id = "Jugador" if is_placeholder else raw_riot
@@ -215,186 +492,101 @@ class BanNoobsDB:
         if not clean_puuid and is_placeholder:
             raise ValueError("No se puede registrar un jugador sin PUUID ni Riot ID real.")
 
-        with self._lock, self._connect() as conn:
-            by_puuid = None
-            by_norm = None
-            if clean_puuid:
-                by_puuid = conn.execute(
-                    "SELECT * FROM players WHERE puuid = ?", (clean_puuid,)
-                ).fetchone()
-            # Nunca buscar por nombre genérico ('jugador'), ni enlazar contra otro PUUID distinto
-            if norm:
-                by_norm = conn.execute(
-                    "SELECT * FROM players WHERE riot_id_norm = ? ORDER BY id ASC LIMIT 1",
-                    (norm,),
-                ).fetchone()
-                if by_norm and clean_puuid and by_norm["puuid"] and by_norm["puuid"] != clean_puuid:
-                    by_norm = None
+        by_puuid = None
+        by_norm = None
+        if clean_puuid:
+            by_puuid = conn.execute(f"SELECT * FROM {table} WHERE puuid = ?", (clean_puuid,)).fetchone()
+        if norm:
+            by_norm = conn.execute(
+                f"SELECT * FROM {table} WHERE riot_id_norm = ? ORDER BY id ASC LIMIT 1",
+                (norm,),
+            ).fetchone()
+            if by_norm and clean_puuid and by_norm["puuid"] and by_norm["puuid"] != clean_puuid:
+                by_norm = None
 
-            if by_puuid and by_norm and by_puuid["id"] != by_norm["id"]:
-                # Si había un registro sin PUUID creado manualmente o por LiveAPI, fusionarlo al de PUUID
-                if not by_norm["puuid"]:
-                    self._merge_player_rows(conn, target_id=by_puuid["id"], source_id=by_norm["id"])
-                    by_puuid = conn.execute(
-                        "SELECT * FROM players WHERE id = ?", (by_puuid["id"],)
-                    ).fetchone()
+        if by_puuid and by_norm and by_puuid["id"] != by_norm["id"]:
+            if not by_norm["puuid"]:
+                self._merge_rows_in_table(conn, table=table, target_id=by_puuid["id"], source_id=by_norm["id"])
+                by_puuid = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (by_puuid["id"],)).fetchone()
 
-            target = by_puuid or by_norm
-            if target is None:
+        target = by_puuid or by_norm
+        if target is None:
+            if table == "rep.reported_players":
+                cur = conn.execute(
+                    """
+                    INSERT INTO rep.reported_players (
+                        puuid, riot_id, riot_id_norm, summoner_name, previous_names,
+                        watch_status, notes, is_demo, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, '[]', ?, '', ?, ?, ?)
+                    """,
+                    (clean_puuid, clean_riot_id, norm, summoner_name or "", default_watch_status or "reported", int(is_demo), ts, ts),
+                )
+            else:
                 cur = conn.execute(
                     """
                     INSERT INTO players (
                         puuid, riot_id, riot_id_norm, summoner_name, previous_names,
-                        watch_status, notes, is_demo, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, '[]', 'neutral', '', ?, ?, ?)
+                        is_demo, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, '[]', ?, ?, ?)
                     """,
                     (clean_puuid, clean_riot_id, norm, summoner_name or "", int(is_demo), ts, ts),
                 )
-                player_id = cur.lastrowid
-            else:
-                player_id = target["id"]
-                prev_names: list[str] = [
-                    n for n in json.loads(target["previous_names"] or "[]")
-                    if not is_placeholder_riot_id(n)
-                ]
-                old_riot_id = target["riot_id"]
-                old_is_placeholder = is_placeholder_riot_id(old_riot_id)
+            return int(cur.lastrowid)
 
-                # Jamás sobrescribir un Riot ID real con 'Jugador' ni guardar 'Jugador' como alias previo
-                if is_placeholder and not old_is_placeholder:
-                    final_riot_id = old_riot_id
-                    final_norm = target["riot_id_norm"]
-                else:
-                    final_riot_id = clean_riot_id
-                    final_norm = norm
-                    if (
-                        final_norm
-                        and not old_is_placeholder
-                        and normalize_riot_id(old_riot_id) != final_norm
-                        and old_riot_id not in prev_names
-                    ):
-                        # Solo registrar como alias previo si ese Riot ID NO pertenece activamente a otro PUUID distinto
-                        other_owner = conn.execute(
-                            "SELECT id FROM players WHERE riot_id_norm = ? AND id != ?",
-                            (normalize_riot_id(old_riot_id), player_id),
-                        ).fetchone()
-                        if not other_owner:
-                            prev_names.append(old_riot_id)
+        player_id = int(target["id"])
+        prev_names: list[str] = [
+            n for n in json.loads(target["previous_names"] or "[]")
+            if not is_placeholder_riot_id(n)
+        ]
+        old_riot_id = target["riot_id"]
+        old_is_placeholder = is_placeholder_riot_id(old_riot_id)
 
-                # Eliminar si el nombre actual quedara listado dentro de previous_names
-                prev_names = [
-                    n for n in prev_names if normalize_riot_id(n) != normalize_riot_id(final_riot_id)
-                ]
+        if is_placeholder and not old_is_placeholder:
+            final_riot_id = old_riot_id
+            final_norm = target["riot_id_norm"]
+        else:
+            final_riot_id = clean_riot_id
+            final_norm = norm
+            if (
+                final_norm
+                and not old_is_placeholder
+                and normalize_riot_id(old_riot_id) != final_norm
+                and old_riot_id not in prev_names
+            ):
+                other_owner = conn.execute(
+                    f"SELECT id FROM {table} WHERE riot_id_norm = ? AND id != ?",
+                    (normalize_riot_id(old_riot_id), player_id),
+                ).fetchone()
+                if not other_owner:
+                    prev_names.append(old_riot_id)
 
-                new_puuid = target["puuid"] or clean_puuid
-                new_summ = summoner_name or target["summoner_name"]
-                conn.execute(
-                    """
-                    UPDATE players
-                    SET puuid = ?, riot_id = ?, riot_id_norm = ?, summoner_name = ?,
-                        previous_names = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_puuid,
-                        final_riot_id,
-                        final_norm,
-                        new_summ,
-                        json.dumps(prev_names, ensure_ascii=False),
-                        ts,
-                        player_id,
-                    ),
-                )
+        prev_names = [
+            n for n in prev_names if normalize_riot_id(n) != normalize_riot_id(final_riot_id)
+        ]
+        new_puuid = target["puuid"] or clean_puuid
+        new_summ = summoner_name or target["summoner_name"]
+        conn.execute(
+            f"""
+            UPDATE {table}
+            SET puuid = ?, riot_id = ?, riot_id_norm = ?, summoner_name = ?,
+                previous_names = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_puuid,
+                final_riot_id,
+                final_norm,
+                new_summ,
+                json.dumps(prev_names, ensure_ascii=False),
+                ts,
+                player_id,
+            ),
+        )
+        return player_id
 
-            return self._get_player_enriched_conn(conn, int(player_id))
-
-    def sanitize_placeholder_corruption(self, my_riot_ids: set[str] | None = None) -> dict[str, int]:
-        """
-        Repara registros contaminados por el antiguo fallback 'Jugador':
-        - Quita 'Jugador' y duplicados del propio nombre en `previous_names`.
-        - Si un alias coincide con tu propio Riot ID (ej. Vyperr#5829) en otro jugador, lo remueve.
-        - Elimina filas huérfanas llamadas 'Jugador' sin incidentes reportados.
-        """
-        my_norms = {normalize_riot_id(x) for x in (my_riot_ids or set()) if x}
-        cleaned_aliases = 0
-        deleted_placeholders = 0
-
-        with self._lock, self._connect() as conn:
-            # Detectar automáticamente los Riot IDs usados por el usuario en partidas (is_me = 1)
-            for r in conn.execute(
-                "SELECT DISTINCT my_riot_id FROM matches WHERE my_riot_id != ''"
-            ).fetchall():
-                if not is_placeholder_riot_id(r["my_riot_id"]):
-                    my_norms.add(normalize_riot_id(r["my_riot_id"]))
-
-            rows = conn.execute("SELECT id, puuid, riot_id, previous_names, watch_status FROM players").fetchall()
-            active_owner_by_norm: dict[str, int] = {}
-            for r in rows:
-                rn = normalize_riot_id(r["riot_id"])
-                if rn and not is_placeholder_riot_id(r["riot_id"]):
-                    active_owner_by_norm[rn] = int(r["id"])
-
-            for row in rows:
-                rid = row["riot_id"]
-                if "#" in rid:
-                    left, right = rid.split("#", 1)
-                    fixed_rid = f"{left.strip()}#{right.strip()}"
-                else:
-                    fixed_rid = rid.strip()
-                rid_norm = normalize_riot_id(fixed_rid)
-                prev = json.loads(row["previous_names"] or "[]")
-                new_prev = []
-                for alias in prev:
-                    a_norm = normalize_riot_id(alias)
-                    if is_placeholder_riot_id(alias):
-                        continue
-                    if a_norm == rid_norm:
-                        continue
-                    if a_norm in my_norms and rid_norm not in my_norms:
-                        continue
-                    # Si ese alias es el Riot ID activo de OTRO jugador distinto (ej. disfraz de Neeko), limpiarlo
-                    owner_id = active_owner_by_norm.get(a_norm)
-                    if owner_id is not None and owner_id != int(row["id"]):
-                        continue
-                    if alias not in new_prev:
-                        new_prev.append(alias)
-                if new_prev != prev or fixed_rid != rid:
-                    conn.execute(
-                        "UPDATE players SET riot_id = ?, riot_id_norm = ?, previous_names = ? WHERE id = ?",
-                        (fixed_rid, rid_norm, json.dumps(new_prev, ensure_ascii=False), row["id"]),
-                    )
-                    cleaned_aliases += 1
-
-            # Borrar filas 'Jugador' que no tengan reportes
-            orphan_rows = conn.execute(
-                """
-                SELECT p.id FROM players p
-                LEFT JOIN incidents i ON i.player_id = p.id
-                WHERE i.id IS NULL AND (LOWER(p.riot_id) = 'jugador' OR p.riot_id_norm = 'jugador')
-                """
-            ).fetchall()
-            for o in orphan_rows:
-                conn.execute("DELETE FROM players WHERE id = ?", (o["id"],))
-                deleted_placeholders += 1
-
-            # Borrar partidas InProgress viejas que solo tenían jugadores placeholder ('Jugador')
-            conn.execute(
-                """
-                DELETE FROM matches
-                WHERE phase_recorded != 'EndOfGame'
-                  AND id NOT IN (SELECT DISTINCT match_id FROM match_players)
-                  AND id NOT IN (SELECT DISTINCT match_id FROM incidents WHERE match_id IS NOT NULL)
-                """
-            )
-
-        return {
-            "cleaned_aliases": cleaned_aliases,
-            "deleted_placeholders": deleted_placeholders,
-        }
-
-    def _merge_player_rows(self, conn: sqlite3.Connection, target_id: int, source_id: int) -> None:
-        src = conn.execute("SELECT * FROM players WHERE id = ?", (source_id,)).fetchone()
-        tgt = conn.execute("SELECT * FROM players WHERE id = ?", (target_id,)).fetchone()
+    def _merge_rows_in_table(self, conn: sqlite3.Connection, table: str, target_id: int, source_id: int) -> None:
+        src = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (source_id,)).fetchone()
+        tgt = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (target_id,)).fetchone()
         if not src or not tgt:
             return
         prev = json.loads(tgt["previous_names"] or "[]")
@@ -403,78 +595,165 @@ class BanNoobsDB:
                 prev.append(extra)
         if src["riot_id"] != tgt["riot_id"] and src["riot_id"] not in prev:
             prev.append(src["riot_id"])
-        merged_notes = "\n".join(filter(None, [tgt["notes"].strip(), src["notes"].strip()]))
-        merged_status = "reported" if "reported" in (tgt["watch_status"], src["watch_status"]) else (
-            "watch" if "watch" in (tgt["watch_status"], src["watch_status"]) else "neutral"
-        )
-        conn.execute("UPDATE incidents SET player_id = ? WHERE player_id = ?", (target_id, source_id))
-        conn.execute(
-            "UPDATE OR IGNORE match_players SET player_id = ? WHERE player_id = ?",
-            (target_id, source_id),
-        )
-        conn.execute("DELETE FROM match_players WHERE player_id = ?", (source_id,))
-        conn.execute(
-            "UPDATE players SET previous_names = ?, notes = ?, watch_status = ? WHERE id = ?",
-            (json.dumps(prev, ensure_ascii=False), merged_notes, merged_status, target_id),
-        )
-        conn.execute("DELETE FROM players WHERE id = ?", (source_id,))
 
-    def _get_player_enriched_conn(self, conn: sqlite3.Connection, player_id: int) -> dict[str, Any]:
-        row = conn.execute("SELECT * FROM players WHERE id = ?", (player_id,)).fetchone()
-        if not row:
-            return {}
-        incidents = conn.execute(
-            """
-            SELECT i.*, m.queue_name, m.started_at AS match_started_at
-            FROM incidents i
-            LEFT JOIN matches m ON m.id = i.match_id
-            WHERE i.player_id = ?
-            ORDER BY i.created_at DESC, i.id DESC
-            """,
-            (player_id,),
-        ).fetchall()
+        if table == "rep.reported_players":
+            merged_notes = "\n".join(filter(None, [tgt["notes"].strip(), src["notes"].strip()]))
+            merged_sanctioned = int(bool(tgt["riot_sanctioned"]) or bool(src["riot_sanctioned"]))
+            merged_s_reason = tgt["riot_sanction_reason"] or src["riot_sanction_reason"]
+            merged_s_at = tgt["riot_sanctioned_at"] or src["riot_sanctioned_at"]
+            merged_muted = int(bool(tgt["alert_muted"]) or bool(src["alert_muted"]))
+            conn.execute("UPDATE rep.incidents SET player_id = ? WHERE player_id = ?", (target_id, source_id))
+            conn.execute(
+                """
+                UPDATE rep.reported_players
+                SET previous_names = ?, notes = ?, riot_sanctioned = ?,
+                    riot_sanction_reason = ?, riot_sanctioned_at = ?, alert_muted = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(prev, ensure_ascii=False),
+                    merged_notes,
+                    merged_sanctioned,
+                    merged_s_reason,
+                    merged_s_at,
+                    merged_muted,
+                    target_id,
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE OR IGNORE match_players SET player_id = ? WHERE player_id = ?",
+                (target_id, source_id),
+            )
+            conn.execute("DELETE FROM match_players WHERE player_id = ?", (source_id,))
+            conn.execute(
+                "UPDATE players SET previous_names = ? WHERE id = ?",
+                (json.dumps(prev, ensure_ascii=False), target_id),
+            )
+        conn.execute(f"DELETE FROM {table} WHERE id = ?", (source_id,))
+
+    def _find_rep_player_conn(
+        self,
+        conn: sqlite3.Connection,
+        puuid: str | None = None,
+        riot_id: str | None = None,
+    ) -> sqlite3.Row | None:
+        clean_puuid = puuid.strip() if puuid and puuid.strip() else None
+        if clean_puuid:
+            row = conn.execute("SELECT * FROM rep.reported_players WHERE puuid = ?", (clean_puuid,)).fetchone()
+            if row:
+                return row
+        norm = normalize_riot_id(riot_id)
+        if norm and not is_placeholder_riot_id(riot_id):
+            row = conn.execute(
+                "SELECT * FROM rep.reported_players WHERE riot_id_norm = ? ORDER BY id ASC LIMIT 1",
+                (norm,),
+            ).fetchone()
+            if row and (not clean_puuid or not row["puuid"] or row["puuid"] == clean_puuid):
+                return row
+        return None
+
+    def _find_user_player_ids_conn(
+        self,
+        conn: sqlite3.Connection,
+        puuid: str | None = None,
+        riot_id: str | None = None,
+    ) -> list[int]:
+        ids: list[int] = []
+        clean_puuid = puuid.strip() if puuid and puuid.strip() else None
+        if clean_puuid:
+            for r in conn.execute("SELECT id FROM players WHERE puuid = ?", (clean_puuid,)).fetchall():
+                ids.append(int(r["id"]))
+        norm = normalize_riot_id(riot_id)
+        if norm and not is_placeholder_riot_id(riot_id):
+            for r in conn.execute("SELECT id, puuid FROM players WHERE riot_id_norm = ?", (norm,)).fetchall():
+                if not clean_puuid or not r["puuid"] or r["puuid"] == clean_puuid:
+                    if int(r["id"]) not in ids:
+                        ids.append(int(r["id"]))
+        return ids
+
+    # -------------------- PLAYERS (API PÚBLICA) --------------------
+
+    def upsert_player(
+        self,
+        riot_id: str,
+        puuid: str | None = None,
+        summoner_name: str = "",
+        is_demo: bool = False,
+    ) -> dict[str, Any]:
+        """Inserta o actualiza un jugador en `user.db` (y si ya existe en `reports.db`, mantiene su alias sincronizado)."""
+        with self._lock, self._connect() as conn:
+            user_pid = self._upsert_table_player_conn(
+                conn,
+                table="players",
+                riot_id=riot_id,
+                puuid=puuid,
+                summoner_name=summoner_name,
+                is_demo=is_demo,
+            )
+            # Si ya existe en reports.db (por PUUID o Riot ID), mantener su nombre/alias actualizado también en reports.db
+            existing_rep = self._find_rep_player_conn(conn, puuid=puuid, riot_id=riot_id)
+            if existing_rep is not None:
+                self._upsert_table_player_conn(
+                    conn,
+                    table="rep.reported_players",
+                    riot_id=riot_id,
+                    puuid=puuid or existing_rep["puuid"],
+                    summoner_name=summoner_name,
+                    is_demo=is_demo,
+                )
+            return self._get_user_player_enriched_conn(conn, user_pid)
+
+    def _enrich_with_encounters_conn(
+        self,
+        conn: sqlite3.Connection,
+        user_pids: list[int],
+        parsed_incidents: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if not user_pids:
+            return {
+                "encounter_count": 0,
+                "ally_encounters": 0,
+                "enemy_encounters": 0,
+                "clean_encounters_after_last_report": 0,
+                "last_clean_encounter": None,
+            }
+
+        ph = ",".join("?" for _ in user_pids)
         encounters = conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS cnt,
                    SUM(CASE WHEN mp.team = 'ALLY' AND mp.is_me = 0 THEN 1 ELSE 0 END) AS ally_cnt,
                    SUM(CASE WHEN mp.team = 'ENEMY' THEN 1 ELSE 0 END) AS enemy_cnt
             FROM match_players mp
-            WHERE mp.player_id = ? AND mp.is_me = 0
+            WHERE mp.player_id IN ({ph}) AND mp.is_me = 0
             """,
-            (player_id,),
+            tuple(user_pids),
         ).fetchone()
 
-        parsed_incidents = []
-        for inc in incidents:
-            d = dict(inc)
-            d["categories"] = json.loads(d["categories"] or "[]")
-            parsed_incidents.append(d)
-
-        # Calcular encuentros limpios posteriores al último reporte (para distinguir mal día vs. reincidente crónico)
         reported_match_ids = {int(inc["match_id"]) for inc in parsed_incidents if inc.get("match_id") is not None}
+        reported_game_ids = {str(inc["game_id"]) for inc in parsed_incidents if inc.get("game_id")}
         match_history = conn.execute(
-            """
+            f"""
             SELECT m.id AS match_id, m.game_id, m.started_at, m.phase_recorded, m.duration_sec,
                    mp.team, mp.champion, mp.kills, mp.deaths, mp.assists
             FROM match_players mp
             JOIN matches m ON m.id = mp.match_id
-            WHERE mp.player_id = ? AND mp.is_me = 0
+            WHERE mp.player_id IN ({ph}) AND mp.is_me = 0
             ORDER BY m.id DESC
             """,
-            (player_id,),
+            tuple(user_pids),
         ).fetchall()
 
         clean_after_last_report = 0
         last_clean_encounter: dict[str, Any] | None = None
         for mh in match_history:
             mid_val = int(mh["match_id"])
-            if mid_val in reported_match_ids:
+            if mid_val in reported_match_ids or str(mh["game_id"]) in reported_game_ids:
                 break
-            # No contar Remakes (< 4 min) como partida limpia
             dur_val = int(mh["duration_sec"] or 0)
             if mh["phase_recorded"] == "EndOfGame" and 0 < dur_val < 240:
                 continue
-            # Solo contar encuentros finalizados (o con KDA registrado) como partida limpia
             has_played_stats = (
                 mh["phase_recorded"] == "EndOfGame"
                 or int(mh["kills"] or 0) > 0
@@ -494,15 +773,43 @@ class BanNoobsDB:
                     "kda_text": f"{int(mh['kills'] or 0)}/{int(mh['deaths'] or 0)}/{int(mh['assists'] or 0)}",
                 }
 
+        return {
+            "encounter_count": int(encounters["cnt"] or 0) if encounters else 0,
+            "ally_encounters": int(encounters["ally_cnt"] or 0) if encounters else 0,
+            "enemy_encounters": int(encounters["enemy_cnt"] or 0) if encounters else 0,
+            "clean_encounters_after_last_report": clean_after_last_report,
+            "last_clean_encounter": last_clean_encounter,
+        }
+
+    def _get_rep_player_enriched_conn(self, conn: sqlite3.Connection, rep_player_id: int) -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM rep.reported_players WHERE id = ?", (rep_player_id,)).fetchone()
+        if not row:
+            return {}
+        incidents = conn.execute(
+            """
+            SELECT i.*, m.queue_name, m.started_at AS match_started_at
+            FROM rep.incidents i
+            LEFT JOIN matches m ON m.id = i.match_id
+            WHERE i.player_id = ?
+            ORDER BY i.created_at DESC, i.id DESC
+            """,
+            (rep_player_id,),
+        ).fetchall()
+
+        parsed_incidents = []
+        for inc in incidents:
+            d = dict(inc)
+            d["categories"] = json.loads(d["categories"] or "[]")
+            parsed_incidents.append(d)
+
+        user_pids = self._find_user_player_ids_conn(conn, puuid=row["puuid"], riot_id=row["riot_id"])
+        enc_info = self._enrich_with_encounters_conn(conn, user_pids, parsed_incidents)
+
         player_dict = dict(row)
         player_dict["previous_names"] = json.loads(player_dict["previous_names"] or "[]")
         player_dict["incident_count"] = len(parsed_incidents)
         player_dict["incidents"] = parsed_incidents
-        player_dict["encounter_count"] = int(encounters["cnt"] or 0) if encounters else 0
-        player_dict["ally_encounters"] = int(encounters["ally_cnt"] or 0) if encounters else 0
-        player_dict["enemy_encounters"] = int(encounters["enemy_cnt"] or 0) if encounters else 0
-        player_dict["clean_encounters_after_last_report"] = clean_after_last_report
-        player_dict["last_clean_encounter"] = last_clean_encounter
+        player_dict.update(enc_info)
         player_dict["is_reported"] = len(parsed_incidents) > 0 or player_dict["watch_status"] == "reported"
         player_dict["riot_sanctioned"] = bool(player_dict.get("riot_sanctioned", 0))
         player_dict["riot_sanction_reason"] = str(player_dict.get("riot_sanction_reason") or "")
@@ -510,48 +817,54 @@ class BanNoobsDB:
         player_dict["alert_muted"] = bool(player_dict.get("alert_muted", 0))
         return player_dict
 
-    def set_player_alert_muted(self, player_id: int, muted: bool) -> dict[str, Any]:
-        """Activa o desactiva el modo 'En observación / Alerta silenciada' conservando el historial."""
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE players SET alert_muted = ?, updated_at = ? WHERE id = ?",
-                (int(bool(muted)), now_iso(), int(player_id)),
-            )
-            return self._get_player_enriched_conn(conn, int(player_id))
+    def _get_user_player_enriched_conn(self, conn: sqlite3.Connection, user_player_id: int) -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM players WHERE id = ?", (user_player_id,)).fetchone()
+        if not row:
+            return {}
+        rep_row = self._find_rep_player_conn(conn, puuid=row["puuid"], riot_id=row["riot_id"])
+        if rep_row is not None:
+            enriched = self._get_rep_player_enriched_conn(conn, int(rep_row["id"]))
+            # Preservar el id de user.db cuando se consulta por user_player_id si no hay conflicto,
+            # pero exponer rep_player_id claramente
+            enriched["user_player_id"] = int(row["id"])
+            enriched["rep_player_id"] = int(rep_row["id"])
+            enriched["id"] = int(row["id"])
+            return enriched
 
-    def set_player_riot_sanction(
-        self,
-        player_id: int,
-        sanctioned: bool,
-        reason: str = "",
-    ) -> dict[str, Any]:
-        """Marca o desmarca si Riot ya sancionó a este jugador (y el motivo que indicó Riot)."""
-        ts = now_iso()
-        clean_reason = reason.strip() if sanctioned else ""
-        sanctioned_at = ts if sanctioned else ""
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE players
-                SET riot_sanctioned = ?, riot_sanction_reason = ?, riot_sanctioned_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (int(bool(sanctioned)), clean_reason, sanctioned_at, ts, int(player_id)),
-            )
-            return self._get_player_enriched_conn(conn, int(player_id))
+        enc_info = self._enrich_with_encounters_conn(conn, [user_player_id], [])
+        player_dict = dict(row)
+        player_dict["previous_names"] = json.loads(player_dict["previous_names"] or "[]")
+        player_dict["watch_status"] = "neutral"
+        player_dict["notes"] = ""
+        player_dict["incident_count"] = 0
+        player_dict["incidents"] = []
+        player_dict.update(enc_info)
+        player_dict["is_reported"] = False
+        player_dict["riot_sanctioned"] = False
+        player_dict["riot_sanction_reason"] = ""
+        player_dict["riot_sanctioned_at"] = ""
+        player_dict["alert_muted"] = False
+        player_dict["user_player_id"] = int(row["id"])
+        player_dict["rep_player_id"] = None
+        return player_dict
 
     def get_player(self, player_id: int) -> dict[str, Any]:
+        """Obtiene un jugador buscando primero en `reports.db` y luego en `user.db`."""
         with self._lock, self._connect() as conn:
-            return self._get_player_enriched_conn(conn, player_id)
+            rep = conn.execute("SELECT id FROM rep.reported_players WHERE id = ?", (int(player_id),)).fetchone()
+            if rep:
+                return self._get_rep_player_enriched_conn(conn, int(player_id))
+            return self._get_user_player_enriched_conn(conn, int(player_id))
 
     def list_reported_players(self, search: str = "") -> list[dict[str, Any]]:
+        """Lista todos los jugadores reportados / sancionados desde `reports.db`."""
         q = f"%{search.strip().lower()}%" if search.strip() else "%"
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT DISTINCT p.id
-                FROM players p
-                LEFT JOIN incidents i ON i.player_id = p.id
+                FROM rep.reported_players p
+                LEFT JOIN rep.incidents i ON i.player_id = p.id
                 WHERE (i.id IS NOT NULL OR p.watch_status IN ('reported', 'watch') OR p.riot_sanctioned = 1)
                   AND (
                       LOWER(p.riot_id) LIKE ?
@@ -564,7 +877,7 @@ class BanNoobsDB:
                 """,
                 (q, q, q, q, q),
             ).fetchall()
-            result = [self._get_player_enriched_conn(conn, r["id"]) for r in rows]
+            result = [self._get_rep_player_enriched_conn(conn, int(r["id"])) for r in rows]
         result.sort(
             key=lambda p: (
                 p.get("incidents", [{}])[0].get("created_at", p.get("updated_at", ""))
@@ -576,7 +889,7 @@ class BanNoobsDB:
         return result
 
     def search_unreported_players(self, search: str, limit: int = 25) -> list[dict[str, Any]]:
-        """Busca jugadores de partidas pasadas que NO han sido reportados ni marcados todavía."""
+        """Busca en `user.db` jugadores de partidas pasadas que NO existen aún en `reports.db`."""
         term = search.strip().lower()
         if not term:
             return []
@@ -584,14 +897,10 @@ class BanNoobsDB:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT DISTINCT p.id
+                SELECT DISTINCT p.id, p.puuid, p.riot_id
                 FROM players p
                 JOIN match_players mp ON mp.player_id = p.id AND mp.is_me = 0
-                LEFT JOIN incidents i ON i.player_id = p.id
-                WHERE i.id IS NULL
-                  AND p.watch_status NOT IN ('reported', 'watch')
-                  AND p.riot_sanctioned = 0
-                  AND (
+                WHERE (
                       LOWER(p.riot_id) LIKE ?
                       OR LOWER(p.previous_names) LIKE ?
                       OR LOWER(p.summoner_name) LIKE ?
@@ -599,13 +908,17 @@ class BanNoobsDB:
                 ORDER BY p.updated_at DESC
                 LIMIT ?
                 """,
-                (q, q, q, int(limit)),
+                (q, q, q, int(limit) * 2),
             ).fetchall()
 
             results = []
             for r in rows:
+                if len(results) >= limit:
+                    break
+                if self._find_rep_player_conn(conn, puuid=r["puuid"], riot_id=r["riot_id"]) is not None:
+                    continue
                 pid = int(r["id"])
-                p_data = self._get_player_enriched_conn(conn, pid)
+                p_data = self._get_user_player_enriched_conn(conn, pid)
                 m_rows = conn.execute(
                     """
                     SELECT m.id AS match_id, m.game_id, m.started_at, m.queue_name,
@@ -633,21 +946,123 @@ class BanNoobsDB:
                 results.append(p_data)
             return results
 
-    def update_player_notes(self, player_id: int, notes: str, watch_status: str | None = None) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
-            if watch_status:
-                conn.execute(
-                    "UPDATE players SET notes = ?, watch_status = ?, updated_at = ? WHERE id = ?",
-                    (notes.strip(), watch_status, now_iso(), player_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE players SET notes = ?, updated_at = ? WHERE id = ?",
-                    (notes.strip(), now_iso(), player_id),
-                )
-            return self._get_player_enriched_conn(conn, player_id)
+    def _ensure_rep_player_for_id_conn(self, conn: sqlite3.Connection, player_id: int) -> int | None:
+        """Si `player_id` ya existe en `reports.db`, lo devuelve; si viene de `user.db` (no reportado), lo promociona a `reports.db`."""
+        rep = conn.execute("SELECT id FROM rep.reported_players WHERE id = ?", (int(player_id),)).fetchone()
+        if rep:
+            return int(rep["id"])
+        usr = conn.execute("SELECT * FROM players WHERE id = ?", (int(player_id),)).fetchone()
+        if not usr:
+            return None
+        existing = self._find_rep_player_conn(conn, puuid=usr["puuid"], riot_id=usr["riot_id"])
+        if existing:
+            return int(existing["id"])
+        return self._upsert_table_player_conn(
+            conn,
+            table="rep.reported_players",
+            riot_id=usr["riot_id"],
+            puuid=usr["puuid"],
+            summoner_name=usr["summoner_name"] or "",
+            is_demo=bool(usr["is_demo"]),
+            default_watch_status="neutral",
+        )
 
-    # -------------------- MATCHES --------------------
+    def set_player_riot_sanction(self, player_id: int, sanctioned: bool, reason: str = "") -> dict[str, Any]:
+        """Marca o desmarca sanción de Riot exclusivamente en `reports.db`."""
+        ts = now_iso()
+        clean_reason = reason.strip() if sanctioned else ""
+        sanctioned_at = ts if sanctioned else ""
+        with self._lock, self._connect() as conn:
+            rep_id = self._ensure_rep_player_for_id_conn(conn, int(player_id))
+            if rep_id is None:
+                return {}
+            conn.execute(
+                """
+                UPDATE rep.reported_players
+                SET riot_sanctioned = ?, riot_sanction_reason = ?, riot_sanctioned_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (int(bool(sanctioned)), clean_reason, sanctioned_at, ts, rep_id),
+            )
+            return self._get_rep_player_enriched_conn(conn, rep_id)
+
+    def set_player_alert_muted(self, player_id: int, muted: bool) -> dict[str, Any]:
+        """Activa o desactiva el silencio de alerta exclusivamente en `reports.db`."""
+        with self._lock, self._connect() as conn:
+            rep_id = self._ensure_rep_player_for_id_conn(conn, int(player_id))
+            if rep_id is None:
+                return {}
+            conn.execute(
+                "UPDATE rep.reported_players SET alert_muted = ?, updated_at = ? WHERE id = ?",
+                (int(bool(muted)), now_iso(), rep_id),
+            )
+            return self._get_rep_player_enriched_conn(conn, rep_id)
+
+    def sanitize_placeholder_corruption(self, my_riot_ids: set[str] | None = None) -> dict[str, int]:
+        """Limpia placeholders o alias falsos en ambas bases (`user.db` y `reports.db`)."""
+        my_norms = {normalize_riot_id(x) for x in (my_riot_ids or set()) if x}
+        cleaned_aliases = 0
+        deleted_placeholders = 0
+
+        with self._lock, self._connect() as conn:
+            for r in conn.execute("SELECT DISTINCT my_riot_id FROM matches WHERE my_riot_id != ''").fetchall():
+                if not is_placeholder_riot_id(r["my_riot_id"]):
+                    my_norms.add(normalize_riot_id(r["my_riot_id"]))
+
+            for table in ("players", "rep.reported_players"):
+                rows = conn.execute(f"SELECT id, puuid, riot_id, previous_names FROM {table}").fetchall()
+                active_owner_by_norm: dict[str, int] = {}
+                for r in rows:
+                    rn = normalize_riot_id(r["riot_id"])
+                    if rn and not is_placeholder_riot_id(r["riot_id"]):
+                        active_owner_by_norm[rn] = int(r["id"])
+
+                for row in rows:
+                    rid = row["riot_id"]
+                    if "#" in rid:
+                        left, right = rid.split("#", 1)
+                        fixed_rid = f"{left.strip()}#{right.strip()}"
+                    else:
+                        fixed_rid = rid.strip()
+                    rid_norm = normalize_riot_id(fixed_rid)
+                    prev = json.loads(row["previous_names"] or "[]")
+                    new_prev = []
+                    for alias in prev:
+                        a_norm = normalize_riot_id(alias)
+                        if is_placeholder_riot_id(alias) or a_norm == rid_norm:
+                            continue
+                        if a_norm in my_norms and rid_norm not in my_norms:
+                            continue
+                        owner_id = active_owner_by_norm.get(a_norm)
+                        if owner_id is not None and owner_id != int(row["id"]):
+                            continue
+                        if alias not in new_prev:
+                            new_prev.append(alias)
+                    if new_prev != prev or fixed_rid != rid:
+                        conn.execute(
+                            f"UPDATE {table} SET riot_id = ?, riot_id_norm = ?, previous_names = ? WHERE id = ?",
+                            (fixed_rid, rid_norm, json.dumps(new_prev, ensure_ascii=False), row["id"]),
+                        )
+                        cleaned_aliases += 1
+
+            orphan_rows = conn.execute(
+                "SELECT id FROM players WHERE LOWER(riot_id) = 'jugador' OR riot_id_norm IN ('jugador', '#')"
+            ).fetchall()
+            for o in orphan_rows:
+                conn.execute("DELETE FROM players WHERE id = ?", (o["id"],))
+                deleted_placeholders += 1
+
+            conn.execute(
+                """
+                DELETE FROM matches
+                WHERE phase_recorded != 'EndOfGame'
+                  AND id NOT IN (SELECT DISTINCT match_id FROM match_players)
+                """
+            )
+
+        return {"cleaned_aliases": cleaned_aliases, "deleted_placeholders": deleted_placeholders}
+
+    # -------------------- MATCHES (user.db) --------------------
 
     def save_or_update_match(
         self,
@@ -666,8 +1081,11 @@ class BanNoobsDB:
         enemy_bans: list[str] | None = None,
         enemy_role_bans: dict[str, str] | None = None,
         my_rank: str = "",
+        lp_before: int | None = None,
+        lp_after: int | None = None,
+        lp_delta: int | None = None,
     ) -> dict[str, Any]:
-        """Guarda o actualiza una partida y todos sus participantes, devolviendo alertas de reincidentes."""
+        """Guarda la partida y sus participantes en `user.db`, cruzando alertas contra `reports.db`."""
         ts = now_iso()
         my_riot_id = ""
         my_champion = ""
@@ -679,25 +1097,23 @@ class BanNoobsDB:
 
         with self._lock, self._connect() as conn:
             if temp_game_id_to_upgrade and temp_game_id_to_upgrade != game_id:
-                existing_real = conn.execute(
-                    "SELECT id FROM matches WHERE game_id = ?", (game_id,)
-                ).fetchone()
+                existing_real = conn.execute("SELECT id FROM matches WHERE game_id = ?", (game_id,)).fetchone()
                 if not existing_real:
                     conn.execute(
                         "UPDATE matches SET game_id = ? WHERE game_id = ?",
                         (game_id, temp_game_id_to_upgrade),
                     )
 
-            existing = conn.execute(
-                "SELECT * FROM matches WHERE game_id = ?", (game_id,)
-            ).fetchone()
-
+            existing = conn.execute("SELECT * FROM matches WHERE game_id = ?", (game_id,)).fetchone()
             win_int = None if win is None else (1 if win else 0)
             ended_at = ts if phase_recorded == "EndOfGame" else (existing["ended_at"] if existing else None)
             ally_bans_json = json.dumps(ally_bans, ensure_ascii=False) if ally_bans else "[]"
             enemy_bans_json = json.dumps(enemy_bans, ensure_ascii=False) if enemy_bans else "[]"
             enemy_role_bans_json = json.dumps(enemy_role_bans, ensure_ascii=False) if enemy_role_bans else "{}"
             clean_rank = (my_rank or "").strip()
+            inferred_lp = parse_rank_to_total_lp(clean_rank)
+            final_lp_before = lp_before if lp_before is not None else (inferred_lp if phase_recorded != "EndOfGame" else None)
+            final_lp_after = lp_after if lp_after is not None else (inferred_lp if phase_recorded == "EndOfGame" else None)
 
             if existing is None:
                 cur = conn.execute(
@@ -705,32 +1121,31 @@ class BanNoobsDB:
                     INSERT INTO matches (
                         game_id, queue_name, game_mode, phase_recorded, started_at, ended_at,
                         duration_sec, my_riot_id, my_champion, win, loading_screenshot,
-                        postgame_screenshot, is_demo, ally_bans, enemy_bans, enemy_role_bans, my_rank
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        postgame_screenshot, is_demo, ally_bans, enemy_bans, enemy_role_bans,
+                        my_rank, lp_before, lp_after, lp_delta
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        game_id,
-                        queue_name or "League of Legends",
-                        game_mode or "CLASSIC",
-                        phase_recorded,
-                        ts,
-                        ended_at,
-                        duration_sec,
-                        my_riot_id,
-                        my_champion,
-                        win_int,
-                        loading_screenshot,
-                        postgame_screenshot,
-                        int(is_demo),
-                        ally_bans_json,
-                        enemy_bans_json,
-                        enemy_role_bans_json,
-                        clean_rank,
+                        game_id, queue_name or "League of Legends", game_mode or "CLASSIC",
+                        phase_recorded, ts, ended_at, duration_sec, my_riot_id, my_champion,
+                        win_int, loading_screenshot, postgame_screenshot, int(is_demo),
+                        ally_bans_json, enemy_bans_json, enemy_role_bans_json, clean_rank,
+                        final_lp_before, final_lp_after, lp_delta,
                     ),
                 )
                 match_id = int(cur.lastrowid)
             else:
                 match_id = int(existing["id"])
+                eff_before = existing["lp_before"] if existing["lp_before"] is not None else final_lp_before
+                eff_after = final_lp_after if final_lp_after is not None else existing["lp_after"]
+                eff_delta = lp_delta
+                if eff_delta is None and eff_before is not None and eff_after is not None:
+                    diff = int(eff_after) - int(eff_before)
+                    if -65 <= diff <= 65 and diff != 0:
+                        eff_delta = diff
+                if eff_delta is None:
+                    eff_delta = existing["lp_delta"]
+
                 conn.execute(
                     """
                     UPDATE matches
@@ -747,50 +1162,48 @@ class BanNoobsDB:
                         ally_bans = CASE WHEN ? != '[]' THEN ? ELSE ally_bans END,
                         enemy_bans = CASE WHEN ? != '[]' THEN ? ELSE enemy_bans END,
                         enemy_role_bans = CASE WHEN ? != '{}' THEN ? ELSE enemy_role_bans END,
-                        my_rank = CASE WHEN ? != '' THEN ? ELSE my_rank END
+                        my_rank = CASE WHEN ? != '' THEN ? ELSE my_rank END,
+                        lp_before = COALESCE(?, lp_before),
+                        lp_after = COALESCE(?, lp_after),
+                        lp_delta = COALESCE(?, lp_delta)
                     WHERE id = ?
                     """,
                     (
-                        queue_name or existing["queue_name"],
-                        game_mode or existing["game_mode"],
-                        phase_recorded,
-                        ended_at,
-                        duration_sec,
-                        duration_sec,
-                        my_riot_id,
-                        my_riot_id,
-                        my_champion,
-                        my_champion,
-                        win_int,
-                        loading_screenshot,
-                        loading_screenshot,
-                        postgame_screenshot,
-                        postgame_screenshot,
-                        ally_bans_json,
-                        ally_bans_json,
-                        enemy_bans_json,
-                        enemy_bans_json,
-                        enemy_role_bans_json,
-                        enemy_role_bans_json,
-                        clean_rank,
-                        clean_rank,
-                        match_id,
+                        queue_name or existing["queue_name"], game_mode or existing["game_mode"],
+                        phase_recorded, ended_at, duration_sec, duration_sec,
+                        my_riot_id, my_riot_id, my_champion, my_champion, win_int,
+                        loading_screenshot, loading_screenshot, postgame_screenshot, postgame_screenshot,
+                        ally_bans_json, ally_bans_json, enemy_bans_json, enemy_bans_json,
+                        enemy_role_bans_json, enemy_role_bans_json, clean_rank, clean_rank,
+                        eff_before, eff_after, eff_delta, match_id,
                     ),
                 )
 
-        # Upsert de cada jugador fuera de transacción anidada (usa el mismo RLock)
-        enriched_participants = []
-        for p in players_payload:
-            raw_rid = (p.get("riot_id") or p.get("summoner_name") or "").strip()
-            if is_placeholder_riot_id(raw_rid) and not p.get("puuid"):
-                continue
-            p_record = self.upsert_player(
-                riot_id=raw_rid,
-                puuid=p.get("puuid"),
-                summoner_name=p.get("summoner_name", ""),
-                is_demo=is_demo,
-            )
-            with self._lock, self._connect() as conn:
+            enriched_participants = []
+            for p in players_payload:
+                raw_rid = (p.get("riot_id") or p.get("summoner_name") or "").strip()
+                if is_placeholder_riot_id(raw_rid) and not p.get("puuid"):
+                    continue
+                user_pid = self._upsert_table_player_conn(
+                    conn,
+                    table="players",
+                    riot_id=raw_rid,
+                    puuid=p.get("puuid"),
+                    summoner_name=p.get("summoner_name", ""),
+                    is_demo=is_demo,
+                )
+                # Si este jugador ya está en reports.db, actualizar su Riot ID / alias si cambió de nombre
+                existing_rep = self._find_rep_player_conn(conn, puuid=p.get("puuid"), riot_id=raw_rid)
+                if existing_rep is not None:
+                    self._upsert_table_player_conn(
+                        conn,
+                        table="rep.reported_players",
+                        riot_id=raw_rid,
+                        puuid=p.get("puuid") or existing_rep["puuid"],
+                        summoner_name=p.get("summoner_name", ""),
+                        is_demo=is_demo,
+                    )
+
                 conn.execute(
                     """
                     INSERT INTO match_players (
@@ -814,26 +1227,16 @@ class BanNoobsDB:
                         damage_dealt = CASE WHEN excluded.damage_dealt > 0 THEN excluded.damage_dealt ELSE match_players.damage_dealt END
                     """,
                     (
-                        match_id,
-                        p_record["id"],
-                        p.get("team", "ALLY"),
-                        int(bool(p.get("is_me", False))),
-                        p.get("champion", ""),
-                        p.get("position", ""),
-                        int(p.get("kills", 0)),
-                        int(p.get("deaths", 0)),
-                        int(p.get("assists", 0)),
-                        int(p.get("cs", 0)),
-                        int(p.get("gold", 0)),
-                        int(p.get("damage_dealt", 0)),
+                        match_id, user_pid, p.get("team", "ALLY"), int(bool(p.get("is_me", False))),
+                        p.get("champion", ""), p.get("position", ""),
+                        int(p.get("kills", 0)), int(p.get("deaths", 0)), int(p.get("assists", 0)),
+                        int(p.get("cs", 0)), int(p.get("gold", 0)), int(p.get("damage_dealt", 0)),
                     ),
                 )
-            enriched_participants.append(p_record["id"])
+                enriched_participants.append(user_pid)
 
-        # En EndOfGame tenemos los 10 jugadores oficiales con PUUID: limpiar filas fantasma sin PUUID de esta partida
-        if phase_recorded == "EndOfGame" and enriched_participants:
-            placeholders = ",".join("?" for _ in enriched_participants)
-            with self._lock, self._connect() as conn:
+            if phase_recorded == "EndOfGame" and enriched_participants:
+                placeholders = ",".join("?" for _ in enriched_participants)
                 conn.execute(
                     f"""
                     DELETE FROM match_players
@@ -844,12 +1247,6 @@ class BanNoobsDB:
                     (match_id, *enriched_participants),
                 )
 
-        return self.get_match(match_id)
-
-    def attach_match_screenshot(self, match_id: int, screenshot_path: str, kind: str = "loading") -> dict[str, Any]:
-        col = "loading_screenshot" if kind == "loading" else "postgame_screenshot"
-        with self._lock, self._connect() as conn:
-            conn.execute(f"UPDATE matches SET {col} = ? WHERE id = ?", (screenshot_path, match_id))
         return self.get_match(match_id)
 
     def get_match(self, match_id: int) -> dict[str, Any]:
@@ -876,12 +1273,14 @@ class BanNoobsDB:
             ally_alerts = []
             enemy_alerts = []
             for mp in mp_rows:
-                p_info = self._get_player_enriched_conn(conn, mp["player_id"])
+                p_info = self._get_user_player_enriched_conn(conn, int(mp["player_id"]))
                 reported_in_this_match = any(
-                    inc.get("match_id") == match_id for inc in p_info.get("incidents", [])
+                    inc.get("match_id") == match_id or (match_dict.get("game_id") and inc.get("game_id") == match_dict["game_id"])
+                    for inc in p_info.get("incidents", [])
                 )
                 prior_incidents = [
-                    inc for inc in p_info.get("incidents", []) if inc.get("match_id") != match_id
+                    inc for inc in p_info.get("incidents", [])
+                    if inc.get("match_id") != match_id and not (match_dict.get("game_id") and inc.get("game_id") == match_dict["game_id"])
                 ]
                 merged = {
                     **dict(mp),
@@ -918,12 +1317,10 @@ class BanNoobsDB:
 
     def list_matches(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id FROM matches ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
-        return [self.get_match(r["id"]) for r in rows]
+            rows = conn.execute("SELECT id FROM matches ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [self.get_match(int(r["id"])) for r in rows]
 
-    # -------------------- INCIDENTS / REPORTS --------------------
+    # -------------------- INCIDENTS / REPORTS (reports.db) --------------------
 
     def add_incident(
         self,
@@ -942,32 +1339,40 @@ class BanNoobsDB:
         screenshot_path: str = "",
         is_demo: bool = False,
     ) -> dict[str, Any]:
-        """Registra un reporte contra un jugador y actualiza su estado a 'reported'."""
-        if player_id:
-            player = self.get_player(player_id)
-            if not player:
-                player = self.upsert_player(riot_id=riot_id, puuid=puuid, is_demo=is_demo)
-        else:
-            player = self.upsert_player(riot_id=riot_id, puuid=puuid, is_demo=is_demo)
-
-        pid = int(player["id"])
+        """Registra un reporte exclusivamente en `reports.db`."""
         ts = now_iso()
         clean_cats = [c.strip() for c in categories if c and c.strip()] or ["Conducta antideportiva / Griefing"]
 
         with self._lock, self._connect() as conn:
-            # Si ya reportó al mismo jugador en la misma partida, actualiza ese reporte en vez de duplicarlo
+            resolved_puuid = puuid
+            resolved_riot = riot_id
+            if player_id and (not resolved_puuid or not resolved_riot):
+                usr = conn.execute("SELECT puuid, riot_id FROM players WHERE id = ?", (int(player_id),)).fetchone()
+                if usr:
+                    resolved_puuid = resolved_puuid or usr["puuid"]
+                    resolved_riot = resolved_riot or usr["riot_id"]
+
+            rep_pid = self._upsert_table_player_conn(
+                conn,
+                table="rep.reported_players",
+                riot_id=resolved_riot,
+                puuid=resolved_puuid,
+                is_demo=is_demo,
+                default_watch_status="reported",
+            )
+
             existing_same_match = None
             if match_id is not None:
                 existing_same_match = conn.execute(
-                    "SELECT id FROM incidents WHERE player_id = ? AND match_id = ?",
-                    (pid, match_id),
+                    "SELECT id FROM rep.incidents WHERE player_id = ? AND match_id = ?",
+                    (rep_pid, int(match_id)),
                 ).fetchone()
 
             if existing_same_match:
                 inc_id = int(existing_same_match["id"])
                 conn.execute(
                     """
-                    UPDATE incidents
+                    UPDATE rep.incidents
                     SET categories = ?, severity = ?, minute_ref = ?, details = ?,
                         champion = CASE WHEN ? != '' THEN ? ELSE champion END,
                         kda_text = CASE WHEN ? != '' THEN ? ELSE kda_text END,
@@ -975,87 +1380,80 @@ class BanNoobsDB:
                     WHERE id = ?
                     """,
                     (
-                        json.dumps(clean_cats, ensure_ascii=False),
-                        int(severity),
-                        minute_ref.strip(),
-                        details.strip(),
-                        champion,
-                        champion,
-                        kda_text,
-                        kda_text,
-                        screenshot_path,
-                        screenshot_path,
-                        inc_id,
+                        json.dumps(clean_cats, ensure_ascii=False), int(severity),
+                        minute_ref.strip(), details.strip(),
+                        champion, champion, kda_text, kda_text,
+                        screenshot_path, screenshot_path, inc_id,
                     ),
                 )
             else:
                 cur = conn.execute(
                     """
-                    INSERT INTO incidents (
+                    INSERT INTO rep.incidents (
                         player_id, match_id, game_id, created_at, team, champion, kda_text,
                         categories, severity, minute_ref, details, screenshot_path, is_demo
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        pid,
-                        match_id,
-                        str(game_id or ""),
-                        ts,
-                        team or "ALLY",
-                        champion or "",
-                        kda_text or "",
-                        json.dumps(clean_cats, ensure_ascii=False),
-                        int(severity),
-                        minute_ref.strip(),
-                        details.strip(),
-                        screenshot_path or "",
-                        int(is_demo),
+                        rep_pid, match_id, str(game_id or ""), ts, team or "ALLY",
+                        champion or "", kda_text or "",
+                        json.dumps(clean_cats, ensure_ascii=False), int(severity),
+                        minute_ref.strip(), details.strip(), screenshot_path or "", int(is_demo),
                     ),
                 )
                 inc_id = int(cur.lastrowid)
 
             conn.execute(
-                "UPDATE players SET watch_status = 'reported', updated_at = ? WHERE id = ?",
-                (ts, pid),
+                "UPDATE rep.reported_players SET watch_status = 'reported', updated_at = ? WHERE id = ?",
+                (ts, rep_pid),
             )
+            updated_player = self._get_rep_player_enriched_conn(conn, rep_pid)
 
-        updated_player = self.get_player(pid)
         return {"incident_id": inc_id, "player": updated_player}
 
     def delete_incident(self, incident_id: int) -> bool:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT player_id FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+            row = conn.execute("SELECT player_id FROM rep.incidents WHERE id = ?", (int(incident_id),)).fetchone()
             if not row:
                 return False
             pid = int(row["player_id"])
-            conn.execute("DELETE FROM incidents WHERE id = ?", (incident_id,))
-            rem = conn.execute("SELECT COUNT(*) AS c FROM incidents WHERE player_id = ?", (pid,)).fetchone()
+            conn.execute("DELETE FROM rep.incidents WHERE id = ?", (int(incident_id),))
+            rem = conn.execute("SELECT COUNT(*) AS c FROM rep.incidents WHERE player_id = ?", (pid,)).fetchone()
             if rem and int(rem["c"]) == 0:
-                conn.execute("UPDATE players SET watch_status = 'neutral' WHERE id = ?", (pid,))
+                p_row = conn.execute("SELECT riot_sanctioned FROM rep.reported_players WHERE id = ?", (pid,)).fetchone()
+                if p_row and not p_row["riot_sanctioned"]:
+                    conn.execute("DELETE FROM rep.reported_players WHERE id = ?", (pid,))
+                else:
+                    conn.execute("UPDATE rep.reported_players SET watch_status = 'neutral' WHERE id = ?", (pid,))
             return True
 
-    def create_backup(self, backups_dir: Path) -> Path:
-        """Crea una copia de seguridad atómica de la base SQLite usando la API online backup()."""
+    # -------------------- BACKUPS & ESTADÍSTICAS --------------------
+
+    def create_backup(self, backups_dir: Path) -> list[Path]:
+        """Crea copias de seguridad atómicas de `reports.db` y `user.db` usando SQLite backup()."""
         backups_dir = Path(backups_dir)
         backups_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        dest_path = backups_dir / f"bannoobs_backup_{stamp}.db"
-        with self._lock, self._connect() as src:
-            dst = sqlite3.connect(str(dest_path))
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-        return dest_path
+        out_paths: list[Path] = []
+        with self._lock:
+            for src_path, prefix in ((self.reports_db_path, "reports"), (self.user_db_path, "user")):
+                dest_path = backups_dir / f"{prefix}_backup_{stamp}.db"
+                src = sqlite3.connect(str(src_path), timeout=15.0)
+                dst = sqlite3.connect(str(dest_path))
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+                    src.close()
+                out_paths.append(dest_path)
+        return out_paths
 
     def get_dashboard_stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
-            total_reported = conn.execute(
-                "SELECT COUNT(DISTINCT player_id) AS c FROM incidents"
-            ).fetchone()["c"]
-            total_incidents = conn.execute("SELECT COUNT(*) AS c FROM incidents").fetchone()["c"]
+            total_reported = conn.execute("SELECT COUNT(DISTINCT player_id) AS c FROM rep.incidents").fetchone()["c"]
+            total_incidents = conn.execute("SELECT COUNT(*) AS c FROM rep.incidents").fetchone()["c"]
             repeat_offenders = conn.execute(
-                "SELECT COUNT(*) AS c FROM (SELECT player_id FROM incidents GROUP BY player_id HAVING COUNT(*) >= 2)"
+                "SELECT COUNT(*) AS c FROM (SELECT player_id FROM rep.incidents GROUP BY player_id HAVING COUNT(*) >= 2)"
             ).fetchone()["c"]
             total_matches = conn.execute("SELECT COUNT(*) AS c FROM matches").fetchone()["c"]
         return {
@@ -1066,9 +1464,8 @@ class BanNoobsDB:
         }
 
     def get_reason_stats(self) -> dict[str, Any]:
-        """Calcula el desglose de motivos y niveles de gravedad de todos los incidentes guardados."""
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT categories, severity FROM incidents").fetchall()
+            rows = conn.execute("SELECT categories, severity FROM rep.incidents").fetchall()
 
         reason_counts: dict[str, int] = {}
         severity_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
@@ -1077,13 +1474,11 @@ class BanNoobsDB:
         for r in rows:
             sev = int(r["severity"] or 2)
             severity_counts[sev] = severity_counts.get(sev, 0) + 1
-            cats = json.loads(r["categories"] or "[]")
-            for c in cats:
+            for c in json.loads(r["categories"] or "[]"):
                 name = str(c).strip()
-                if not name:
-                    continue
-                reason_counts[name] = reason_counts.get(name, 0) + 1
-                total_mentions += 1
+                if name:
+                    reason_counts[name] = reason_counts.get(name, 0) + 1
+                    total_mentions += 1
 
         reasons_sorted = [
             {
@@ -1105,7 +1500,6 @@ class BanNoobsDB:
         }
 
     def get_toxicity_schedule_stats(self) -> dict[str, Any]:
-        """Analiza por día de la semana (0=Lun..6=Dom) y hora (0..23) cuándo ocurren más reportes."""
         day_names = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
         day_short = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
         block_defs = [
@@ -1137,16 +1531,11 @@ class BanNoobsDB:
             inc_rows = conn.execute(
                 """
                 SELECT COALESCE(m.started_at, i.created_at) AS event_ts
-                FROM incidents i
+                FROM rep.incidents i
                 LEFT JOIN matches m ON m.id = i.match_id
                 """
             ).fetchall()
-            match_rows = conn.execute(
-                """
-                SELECT started_at, duration_sec, phase_recorded
-                FROM matches
-                """
-            ).fetchall()
+            match_rows = conn.execute("SELECT started_at, duration_sec, phase_recorded FROM matches").fetchall()
 
         total_incidents = 0
         for r in inc_rows:
@@ -1173,37 +1562,39 @@ class BanNoobsDB:
             hour_mat[h] += 1
             total_matches += 1
 
-        grid = []
-        for d in range(7):
-            row_cells = []
-            for h in range(24):
-                inc_c = grid_inc[d][h]
-                mat_c = grid_mat[d][h]
-                rate = round(inc_c / mat_c, 2) if mat_c > 0 else (float(inc_c) if inc_c > 0 else 0.0)
-                row_cells.append({"incidents": inc_c, "matches": mat_c, "rate": rate})
-            grid.append(row_cells)
-
-        by_day = []
-        for d in range(7):
-            inc_c, mat_c = day_inc[d], day_mat[d]
-            rate = round(inc_c / mat_c, 2) if mat_c > 0 else (float(inc_c) if inc_c > 0 else 0.0)
-            by_day.append(
+        grid = [
+            [
                 {
-                    "day_idx": d,
-                    "label": day_names[d],
-                    "short": day_short[d],
-                    "incidents": inc_c,
-                    "matches": mat_c,
-                    "rate": rate,
+                    "incidents": grid_inc[d][h],
+                    "matches": grid_mat[d][h],
+                    "rate": round(grid_inc[d][h] / grid_mat[d][h], 2)
+                    if grid_mat[d][h] > 0
+                    else (float(grid_inc[d][h]) if grid_inc[d][h] > 0 else 0.0),
                 }
-            )
-
-        by_hour = []
-        for h in range(24):
-            inc_c, mat_c = hour_inc[h], hour_mat[h]
-            rate = round(inc_c / mat_c, 2) if mat_c > 0 else (float(inc_c) if inc_c > 0 else 0.0)
-            by_hour.append({"hour": h, "incidents": inc_c, "matches": mat_c, "rate": rate})
-
+                for h in range(24)
+            ]
+            for d in range(7)
+        ]
+        by_day = [
+            {
+                "day_idx": d,
+                "label": day_names[d],
+                "short": day_short[d],
+                "incidents": day_inc[d],
+                "matches": day_mat[d],
+                "rate": round(day_inc[d] / day_mat[d], 2) if day_mat[d] > 0 else (float(day_inc[d]) if day_inc[d] > 0 else 0.0),
+            }
+            for d in range(7)
+        ]
+        by_hour = [
+            {
+                "hour": h,
+                "incidents": hour_inc[h],
+                "matches": hour_mat[h],
+                "rate": round(hour_inc[h] / hour_mat[h], 2) if hour_mat[h] > 0 else (float(hour_inc[h]) if hour_inc[h] > 0 else 0.0),
+            }
+            for h in range(24)
+        ]
         by_block = []
         for label, h_start, h_end in block_defs:
             inc_c = sum(hour_inc[h] for h in range(h_start, h_end + 1))
@@ -1213,10 +1604,8 @@ class BanNoobsDB:
 
         active_hours = [x for x in by_hour if x["incidents"] > 0]
         worst_hour = max(active_hours, key=lambda x: (x["incidents"], x["rate"])) if active_hours else None
-
         active_days = [x for x in by_day if x["incidents"] > 0]
         worst_day = max(active_days, key=lambda x: (x["incidents"], x["rate"])) if active_days else None
-
         played_blocks = [x for x in by_block if x["matches"] > 0]
         calmest_block = min(played_blocks, key=lambda x: (x["rate"], x["incidents"])) if played_blocks else None
 
@@ -1233,7 +1622,6 @@ class BanNoobsDB:
         }
 
     def get_matchup_and_ban_stats(self, role_filter: str = "") -> dict[str, Any]:
-        """Calcula enfrentamientos contra rivales de tu mismo rol (retroactivo) y bans más frecuentes."""
         role_f = role_filter.strip().upper()
         with self._lock, self._connect() as conn:
             match_rows = conn.execute(
@@ -1282,16 +1670,8 @@ class BanNoobsDB:
             entry = agg.setdefault(
                 echamp,
                 {
-                    "champion": echamp,
-                    "games": 0,
-                    "wins": 0,
-                    "losses": 0,
-                    "my_k": 0,
-                    "my_d": 0,
-                    "my_a": 0,
-                    "en_k": 0,
-                    "en_d": 0,
-                    "en_a": 0,
+                    "champion": echamp, "games": 0, "wins": 0, "losses": 0,
+                    "my_k": 0, "my_d": 0, "my_a": 0, "en_k": 0, "en_d": 0, "en_a": 0,
                     "roles": set(),
                 },
             )
@@ -1345,7 +1725,6 @@ class BanNoobsDB:
             target_role = role_f or my_pos
 
             if role_map and target_role and target_role in role_map:
-                # Ban exacto del rival de tu mismo rol (ej. lo que baneó el TOP enemigo)
                 role_specific_bans_only = True
                 ban_c = str(role_map[target_role]).strip()
                 if ban_c and ban_c not in ("Desconocido", "Sin campeón"):
@@ -1385,4 +1764,129 @@ class BanNoobsDB:
             "role_specific_bans": role_specific_bans_only,
             "enemy_bans": enemy_bans_list,
             "ally_bans": ally_bans_list,
+        }
+
+    def update_match_lp_after(self, match_id: int, rank_label: str) -> None:
+        after_lp = parse_rank_to_total_lp(rank_label)
+        if after_lp is None:
+            return
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT lp_before FROM matches WHERE id = ?", (int(match_id),)).fetchone()
+            if not row:
+                return
+            before_lp = row["lp_before"]
+            delta = None
+            if before_lp is not None:
+                diff = int(after_lp) - int(before_lp)
+                if -65 <= diff <= 65 and diff != 0:
+                    delta = diff
+            conn.execute(
+                "UPDATE matches SET my_rank = ?, lp_after = ?, lp_delta = COALESCE(?, lp_delta) WHERE id = ?",
+                (rank_label.strip(), int(after_lp), delta, int(match_id)),
+            )
+
+    def get_lp_progression_stats(self, limit: int = 30) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, game_id, started_at, win, duration_sec, phase_recorded,
+                       my_rank, lp_before, lp_after, lp_delta
+                FROM matches
+                WHERE phase_recorded = 'EndOfGame'
+                  AND NOT (duration_sec > 0 AND duration_sec < 240)
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+
+        rows = list(reversed(rows))
+        points: list[dict[str, Any]] = []
+        win_deltas: list[int] = []
+        loss_deltas: list[int] = []
+
+        prev_lp: int | None = None
+        for r in rows:
+            total_lp = r["lp_after"]
+            if total_lp is None:
+                total_lp = parse_rank_to_total_lp(r["my_rank"])
+            if total_lp is None:
+                continue
+            total_lp = int(total_lp)
+
+            delta = r["lp_delta"]
+            if delta is None and r["lp_before"] is not None:
+                diff = total_lp - int(r["lp_before"])
+                if -65 <= diff <= 65 and diff != 0:
+                    delta = diff
+            if delta is None and prev_lp is not None:
+                diff = total_lp - prev_lp
+                if -65 <= diff <= 65 and diff != 0:
+                    delta = diff
+
+            if delta is not None:
+                if r["win"] == 1 and delta > 0:
+                    win_deltas.append(int(delta))
+                elif r["win"] == 0 and delta < 0:
+                    loss_deltas.append(int(delta))
+
+            points.append(
+                {
+                    "match_id": int(r["id"]),
+                    "game_id": r["game_id"],
+                    "date": (r["started_at"] or "")[:16],
+                    "win": r["win"],
+                    "total_lp": total_lp,
+                    "rank_label": format_total_lp_to_rank(total_lp),
+                    "lp_delta": int(delta) if delta is not None else None,
+                }
+            )
+            prev_lp = total_lp
+
+        avg_win_lp = round(sum(win_deltas) / len(win_deltas), 1) if win_deltas else None
+        avg_loss_lp = round(sum(loss_deltas) / len(loss_deltas), 1) if loss_deltas else None
+        net_lp = (points[-1]["total_lp"] - points[0]["total_lp"]) if len(points) >= 2 else 0
+
+        trend_line: list[dict[str, Any]] = []
+        projected_delta_5 = 0
+        projected_rank_5 = points[-1]["rank_label"] if points else ""
+        trend_direction = "flat"
+
+        if len(points) >= 2:
+            window = points[-15:]
+            n = len(window)
+            xs = list(range(n))
+            ys = [p["total_lp"] for p in window]
+            mean_x = sum(xs) / n
+            mean_y = sum(ys) / n
+            denom = sum((x - mean_x) ** 2 for x in xs)
+            slope = (sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denom) if denom > 0 else 0.0
+            slope = max(-35.0, min(35.0, slope))
+
+            last_lp = points[-1]["total_lp"]
+            projected_delta_5 = int(round(slope * 5))
+            projected_end_lp = max(0, last_lp + projected_delta_5)
+            projected_rank_5 = format_total_lp_to_rank(projected_end_lp)
+            trend_direction = "up" if projected_delta_5 >= 8 else ("down" if projected_delta_5 <= -8 else "flat")
+
+            for step in range(1, 6):
+                est_lp = max(0, int(round(last_lp + slope * step)))
+                trend_line.append(
+                    {
+                        "step": step,
+                        "total_lp": est_lp,
+                        "rank_label": format_total_lp_to_rank(est_lp),
+                    }
+                )
+
+        return {
+            "points": points,
+            "trend_line": trend_line,
+            "avg_win_lp": avg_win_lp,
+            "avg_loss_lp": avg_loss_lp,
+            "net_lp": net_lp,
+            "projected_delta_5": projected_delta_5,
+            "projected_rank_5": projected_rank_5,
+            "trend_direction": trend_direction,
+            "current_rank": points[-1]["rank_label"] if points else "",
         }

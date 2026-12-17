@@ -378,6 +378,38 @@ class LocalLoLConnector:
             return f"{tier_es} · {lp} LP"
         return f"{tier_es} {div} · {lp} LP"
 
+    def get_region_code(self) -> str:
+        """Detecta localmente en qué servidor de LoL iniciaste sesión (NA1, LA1, LA2, EUW1, etc.)."""
+        data = self._lcu_get("/riotclient/region-locale", timeout=1.5)
+        raw = ""
+        if isinstance(data, dict):
+            raw = str(data.get("region") or "").strip().upper()
+        if not raw:
+            return ""
+        normalize_map = {
+            "NA": "NA1",
+            "NA1": "NA1",
+            "LAN": "LA1",
+            "LA1": "LA1",
+            "LAS": "LA2",
+            "LA2": "LA2",
+            "EUW": "EUW1",
+            "EUW1": "EUW1",
+            "EUNE": "EUN1",
+            "EUN1": "EUN1",
+            "BR": "BR1",
+            "BR1": "BR1",
+            "OCE": "OC1",
+            "OC1": "OC1",
+            "JP": "JP1",
+            "JP1": "JP1",
+            "KR": "KR",
+            "TR": "TR1",
+            "TR1": "TR1",
+            "RU": "RU",
+        }
+        return normalize_map.get(raw, raw)
+
     def fetch_active_match(self) -> dict[str, Any] | None:
         """
         Obtiene los 10 jugadores de una partida activa (pantalla de carga o en juego)

@@ -31,6 +31,7 @@ const FALLBACK_COLORS = ["#0ac8b9", "#84cc16", "#eab308", "#6366f1"];
 let appReady = false;
 let liveState = null;
 let lastKnownPhase = null;
+let lastKnownRegion = null;
 let lastTopSig = "";
 let lastLiveSig = "";
 let updateBannerDismissed = false;
@@ -85,8 +86,21 @@ async function refreshLiveState(forceRender = false) {
   try {
     const state = await window.pywebview.api.get_live_state();
     const prevPhase = lastKnownPhase;
+    const prevRegion = lastKnownRegion;
     lastKnownPhase = state.phase;
+    lastKnownRegion = state.region;
     liveState = state;
+
+    // Si cambió de servidor automáticamente (ej. NA1 -> LA1), recargar la pestaña activa
+    if (prevRegion !== null && state.region && state.region !== prevRegion) {
+      csIntelCacheRole = null;
+      csIntelCacheData = null;
+      showToast(`🌎 Servidor detectado: ${state.region_label || state.region}`);
+      if (activeTab === "reported") loadReportedPlayersTab();
+      if (activeTab === "matches") loadMatchesHistoryTab();
+      if (activeTab === "analytics") loadAnalyticsTab();
+      if (activeTab === "matchups") loadMatchupsTab();
+    }
 
     // Cambiar automáticamente a 'Partida Actual / Post-Partida' al entrar en ChampSelect, Pantalla de Carga o Fin de Partida
     const autoLivePhases = new Set(["ChampSelect", "GameStart", "InProgress", "EndOfGame"]);
@@ -98,6 +112,7 @@ async function refreshLiveState(forceRender = false) {
     const topSig = JSON.stringify([
       state.client_connected,
       state.phase,
+      state.region,
       state.my_rank,
       state.version,
       state.update_info ? [state.update_info.available, state.update_info.latest] : null,
@@ -137,6 +152,17 @@ function renderTopStatus(state) {
     pill.classList.add("connected");
   }
   txt.textContent = state.phase_label;
+
+  const regSel = document.getElementById("regionSelect");
+  if (regSel && state.region) {
+    if (!Array.from(regSel.options).some((o) => o.value === state.region)) {
+      const opt = document.createElement("option");
+      opt.value = state.region;
+      opt.textContent = `🌎 ${state.region_label || state.region}`;
+      regSel.appendChild(opt);
+    }
+    regSel.value = state.region;
+  }
 
   const rankPill = document.getElementById("rankBadgePill");
   if (rankPill) {
@@ -1104,10 +1130,138 @@ window.openSanctionModal = function (playerId, riotId, isSanctioned, currentReas
   document.getElementById("sanctionModal").classList.remove("hidden");
 };
 
-/* -------------------- PESTAÑA HISTORIAL DE PARTIDAS -------------------- */
+/* -------------------- PESTAÑA HISTORIAL DE PARTIDAS + GRÁFICA LP -------------------- */
+
+function renderLpChart(lpData) {
+  const emptyEl = document.getElementById("lpChartEmpty");
+  const contentEl = document.getElementById("lpChartContent");
+  const rankBadge = document.getElementById("lpCurrentRankBadge");
+
+  rankBadge.textContent = (lpData && lpData.current_rank) || "Sin datos LP";
+
+  if (!lpData || !lpData.points || lpData.points.length < 2) {
+    emptyEl.classList.remove("hidden");
+    contentEl.classList.add("hidden");
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+  contentEl.classList.remove("hidden");
+
+  const pts = lpData.points;
+  const trend = lpData.trend_line || [];
+  const allVals = [...pts.map((p) => p.total_lp), ...trend.map((t) => t.total_lp)];
+  const minVal = Math.min(...allVals) - 18;
+  const maxVal = Math.max(...allVals) + 18;
+  const valRange = Math.max(maxVal - minVal, 40);
+
+  const padL = 42;
+  const padR = 16;
+  const padT = 18;
+  const padB = 26;
+  const w = 460;
+  const h = 250;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const totalSlots = pts.length + trend.length - 1;
+
+  const xAt = (idx) => padL + (totalSlots > 0 ? (idx / totalSlots) * plotW : 0);
+  const yAt = (val) => padT + ((maxVal - val) / valRange) * plotH;
+
+  // Líneas guía horizontales (4 niveles)
+  const gridLines = [];
+  for (let i = 0; i <= 3; i++) {
+    const gv = minVal + (valRange * i) / 3;
+    const gy = yAt(gv);
+    const shortLbl = `${Math.round(gv % 100)} LP`;
+    gridLines.push(`
+      <line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3" />
+      <text x="${padL - 6}" y="${(gy + 3.5).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="9.5" font-family="Consolas, monospace">${shortLbl}</text>
+    `);
+  }
+
+  // Línea histórica real
+  const histCoords = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.total_lp).toFixed(1)}`).join(" ");
+  const areaCoords = `${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${histCoords} ${xAt(pts.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+
+  // Línea punteada de tendencia futura (+5 partidas)
+  const trendColor =
+    lpData.trend_direction === "up"
+      ? "#10b981"
+      : lpData.trend_direction === "down"
+      ? "#ef4444"
+      : "#f59e0b";
+  let trendSvg = "";
+  if (trend.length > 0) {
+    const startIdx = pts.length - 1;
+    const trendCoords = [
+      `${xAt(startIdx).toFixed(1)},${yAt(pts[startIdx].total_lp).toFixed(1)}`,
+      ...trend.map((t, k) => `${xAt(startIdx + k + 1).toFixed(1)},${yAt(t.total_lp).toFixed(1)}`),
+    ].join(" ");
+    const endX = xAt(startIdx + trend.length);
+    const endY = yAt(trend[trend.length - 1].total_lp);
+    trendSvg = `
+      <polyline points="${trendCoords}" fill="none" stroke="${trendColor}" stroke-width="2" stroke-dasharray="5 4" opacity="0.95" />
+      <circle cx="${endX.toFixed(1)}" cy="${endY.toFixed(1)}" r="4" fill="${trendColor}" stroke="#090d16" stroke-width="1.5">
+        <title>Proyección +5 partidas: ${escapeHtml(trend[trend.length - 1].rank_label)}</title>
+      </circle>
+    `;
+  }
+
+  // Puntos de cada partida
+  const dotsSvg = pts
+    .map((p, i) => {
+      const cx = xAt(i);
+      const cy = yAt(p.total_lp);
+      const fill = p.win === 1 ? "#10b981" : p.win === 0 ? "#ef4444" : "#c8aa6e";
+      const dStr = p.lp_delta !== null ? ` (${p.lp_delta > 0 ? "+" : ""}${p.lp_delta} LP)` : "";
+      return `
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="${fill}" stroke="#090d16" stroke-width="1.5">
+          <title>${escapeHtml(p.date)} · ${escapeHtml(p.rank_label)}${escapeHtml(dStr)}</title>
+        </circle>
+      `;
+    })
+    .join("");
+
+  document.getElementById("lpTrendSvg").innerHTML = `
+    <defs>
+      <linearGradient id="lpAreaGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#c89b3c" stop-opacity="0.28" />
+        <stop offset="100%" stop-color="#c89b3c" stop-opacity="0.0" />
+      </linearGradient>
+    </defs>
+    ${gridLines.join("")}
+    <polygon points="${areaCoords}" fill="url(#lpAreaGrad)" />
+    <polyline points="${histCoords}" fill="none" stroke="#c89b3c" stroke-width="2.4" />
+    ${trendSvg}
+    ${dotsSvg}
+    <text x="${padL}" y="${h - 6}" fill="#64748b" font-size="9.5">Inicio (${pts.length}p)</text>
+    <text x="${xAt(pts.length - 1).toFixed(1)}" y="${h - 6}" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-weight="700">Hoy</text>
+    <text x="${w - padR}" y="${h - 6}" text-anchor="end" fill="${trendColor}" font-size="9.5" font-weight="700">+5 partidas</text>
+  `;
+
+  document.getElementById("lpAvgWin").textContent =
+    lpData.avg_win_lp !== null ? `+${lpData.avg_win_lp} LP` : "—";
+  document.getElementById("lpAvgLoss").textContent =
+    lpData.avg_loss_lp !== null ? `${lpData.avg_loss_lp} LP` : "—";
+  const net = Number(lpData.net_lp || 0);
+  document.getElementById("lpNetDelta").textContent = `${net > 0 ? "+" : ""}${net} LP`;
+
+  const fCard = document.getElementById("lpForecastCard");
+  fCard.className = `lp-forecast-card ${lpData.trend_direction}`;
+  document.getElementById("lpProjectedRank").textContent = lpData.projected_rank_5 || "—";
+  const pDelta = Number(lpData.projected_delta_5 || 0);
+  const arrow = lpData.trend_direction === "up" ? "↗ Tendencia alcista" : lpData.trend_direction === "down" ? "↘ Tendencia a la baja" : "→ Tendencia estable";
+  document.getElementById("lpProjectedDelta").textContent = `${arrow} (${pDelta > 0 ? "+" : ""}${pDelta} LP estimados)`;
+}
 
 async function loadMatchesHistoryTab() {
-  const matches = await window.pywebview.api.list_matches();
+  const [matches, lpData] = await Promise.all([
+    window.pywebview.api.list_matches(),
+    window.pywebview.api.get_lp_progression_stats(),
+  ]);
+  renderLpChart(lpData);
+
   const wrap = document.getElementById("matchesHistoryContainer");
 
   if (!matches || matches.length === 0) {
@@ -1130,6 +1284,10 @@ async function loadMatchesHistoryTab() {
         : m.win === 0
         ? `<span class="tag tag-loss">DERROTA</span>`
         : `<span class="tag tag-outline">${escapeHtml(m.phase_recorded)}</span>`;
+      const lpTag =
+        m.lp_delta !== null && m.lp_delta !== undefined
+          ? `<span class="tag ${m.lp_delta > 0 ? "tag-lp-pos" : "tag-lp-neg"}">${m.lp_delta > 0 ? "+" : ""}${m.lp_delta} LP</span>`
+          : "";
       const alertsCount = (m.ally_alerts || []).length;
       return `
         <div class="reported-card">
@@ -1138,13 +1296,14 @@ async function loadMatchesHistoryTab() {
               <div class="match-meta-top">
                 <span class="tag tag-blue">${escapeHtml(m.queue_name)}</span>
                 ${resTag}
-                ${alertsCount > 0 ? `<span class="badge-offender">${alertsCount} reincidente(s) en equipo</span>` : ""}
+                ${lpTag}
+                ${alertsCount > 0 ? `<span class="badge-offender">${alertsCount} reincidente(s)</span>` : ""}
                 <span class="mono-muted">Match ID: ${escapeHtml(m.game_id)}</span>
               </div>
               <div>
                 <strong>${escapeHtml(m.started_at)}</strong>
-                ${m.my_champion ? ` · Jugaste <strong>${escapeHtml(m.my_champion)}</strong>` : ""}
-                ${m.duration_sec ? ` · Duración: ${formatDuration(m.duration_sec)}` : ""}
+                ${m.my_champion ? ` · <strong>${escapeHtml(m.my_champion)}</strong>` : ""}
+                ${m.duration_sec ? ` · ${formatDuration(m.duration_sec)}` : ""}
               </div>
             </div>
             <button class="btn btn-secondary" onclick="inspectMatch(${m.id})">🔍 Abrir en panel</button>
@@ -1518,6 +1677,27 @@ function bindEvents() {
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
   });
+
+  const regSel = document.getElementById("regionSelect");
+  if (regSel) {
+    regSel.addEventListener("change", async () => {
+      const targetReg = regSel.value;
+      const state = await window.pywebview.api.switch_region(targetReg);
+      liveState = state;
+      lastKnownRegion = state.region;
+      csIntelCacheRole = null;
+      csIntelCacheData = null;
+      lastTopSig = "";
+      lastLiveSig = "";
+      renderTopStatus(state);
+      renderLiveMatchTab(state);
+      if (activeTab === "reported") loadReportedPlayersTab();
+      if (activeTab === "matches") loadMatchesHistoryTab();
+      if (activeTab === "analytics") loadAnalyticsTab();
+      if (activeTab === "matchups") loadMatchupsTab();
+      showToast(`🌎 Mostrando datos de ${state.region_label || targetReg}`);
+    });
+  }
 
   document.getElementById("btnDismissAlert").addEventListener("click", async () => {
     await window.pywebview.api.dismiss_alert();

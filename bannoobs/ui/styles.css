@@ -1741,6 +1741,22 @@ body {
   white-space: nowrap;
 }
 
+.region-select {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-main);
+  padding: 6px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.region-select:focus {
+  outline: none;
+  border-color: var(--border-gold);
+}
+
 .matchups-layout {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(290px, 0.95fr);
@@ -1873,6 +1889,126 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* HISTORIAL DE PARTIDAS + GRÁFICA DE LP */
+.matches-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(380px, 0.95fr);
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.matches-left-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.matches-right-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lp-panel-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lp-svg-wrap {
+  width: 100%;
+  background: #0a101d;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 6px 4px;
+  margin-bottom: 12px;
+}
+
+.lp-trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.lp-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.lp-kpi-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lp-kpi-box span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.lp-kpi-box strong {
+  font-family: Consolas, monospace;
+  font-size: 15px;
+}
+
+.lp-kpi-box.win strong { color: #34d399; }
+.lp-kpi-box.loss strong { color: #fb7185; }
+.lp-kpi-box.net strong { color: var(--gold-bright); }
+
+.lp-forecast-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-left: 4px solid var(--border-gold);
+  border-radius: 8px;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lp-forecast-card.up { border-left-color: #10b981; }
+.lp-forecast-card.down { border-left-color: #ef4444; }
+
+.lp-forecast-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
+.lp-forecast-card strong {
+  font-size: 16px;
+  color: var(--gold-bright);
+}
+
+.tag-lp-pos {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  font-family: Consolas, monospace;
+}
+
+.tag-lp-neg {
+  background: rgba(232, 64, 87, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(232, 64, 87, 0.45);
+  font-family: Consolas, monospace;
 }
 
 .matchup-row {

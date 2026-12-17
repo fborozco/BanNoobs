@@ -512,6 +512,131 @@ def test_updater_version_comparison() -> None:
     assert is_newer_version("v0.9.9", "1.0.0") is False
 
 
+def test_lp_parsing_progression_and_trend_projection(tmp_path: Path) -> None:
+    from bannoobs.db import format_total_lp_to_rank, parse_rank_to_total_lp
+
+    assert parse_rank_to_total_lp("Bronce III · 6 LP") == 506
+    assert parse_rank_to_total_lp("Bronce IV · 85 LP") == 485
+    assert format_total_lp_to_rank(506) == "Bronce III · 6 LP"
+
+    db = BanNoobsDB(tmp_path / "test_lp.db")
+    db.save_or_update_match(
+        game_id="LP-1",
+        phase_recorded="EndOfGame",
+        duration_sec=1600,
+        win=True,
+        my_rank="Bronce IV · 70 LP",
+        lp_before=446,
+        lp_after=470,
+        lp_delta=24,
+        players_payload=[{"puuid": "me", "riot_id": "Vyperr#5829", "team": "ALLY", "is_me": True, "champion": "Karma"}],
+    )
+    db.save_or_update_match(
+        game_id="LP-2",
+        phase_recorded="EndOfGame",
+        duration_sec=1700,
+        win=True,
+        my_rank="Bronce IV · 95 LP",
+        lp_before=470,
+        lp_after=495,
+        lp_delta=25,
+        players_payload=[{"puuid": "me", "riot_id": "Vyperr#5829", "team": "ALLY", "is_me": True, "champion": "Karma"}],
+    )
+    stats = db.get_lp_progression_stats()
+    assert len(stats["points"]) == 2
+    assert stats["avg_win_lp"] == 24.5
+    assert stats["trend_direction"] == "up"
+    assert len(stats["trend_line"]) == 5
+    assert stats["projected_delta_5"] > 0
+
+
+def test_split_databases_reports_db_independent_from_user_db(tmp_path: Path) -> None:
+    db = BanNoobsDB(tmp_path / "data")
+    assert (tmp_path / "data" / "reports.db").is_file()
+    assert (tmp_path / "data" / "user.db").is_file()
+
+    db.save_or_update_match(
+        game_id="SPLIT-1",
+        phase_recorded="EndOfGame",
+        duration_sec=1500,
+        win=False,
+        my_rank="Bronce IV · 80 LP",
+        players_payload=[
+            {"puuid": "me", "riot_id": "Vyperr#5829", "team": "ALLY", "is_me": True, "champion": "Karma"},
+            {"puuid": "p-bad", "riot_id": "SplitTroll#NA1", "team": "ALLY", "is_me": False, "champion": "Yasuo", "kills": 0, "deaths": 14, "assists": 0},
+        ],
+    )
+    db.add_incident(
+        riot_id="SplitTroll#NA1",
+        puuid="p-bad",
+        game_id="SPLIT-1",
+        champion="Yasuo",
+        kda_text="0/14/0",
+        categories=["Muerte intencional (Inting)"],
+        severity=3,
+    )
+
+    # Borrar user.db por completo y verificar que reports.db conserva intacto el jugador reportado
+    (tmp_path / "data" / "user.db").unlink()
+    db_reopened = BanNoobsDB(tmp_path / "data")
+    reported = db_reopened.list_reported_players()
+    assert len(reported) == 1
+    assert reported[0]["riot_id"] == "SplitTroll#NA1"
+    assert reported[0]["incident_count"] == 1
+    assert db_reopened.list_matches() == []
+
+
+def test_multi_server_isolation_na1_and_la1(tmp_path: Path) -> None:
+    engine = AppEngine(base_dir=tmp_path, default_region="NA1")
+    api = DesktopAPI(engine)
+
+    # Reportar un jugador en NA1
+    api.submit_report(
+        {
+            "riot_id": "NATroll#NA1",
+            "puuid": "p-na-1",
+            "game_id": "NA1-1",
+            "team": "ALLY",
+            "champion": "Yasuo",
+            "kda_text": "0/10/0",
+            "categories": ["Muerte intencional (Inting)"],
+            "severity": 3,
+        }
+    )
+    assert len(api.list_reported_players()) == 1
+    assert (tmp_path / "data" / "NA1" / "reports.db").is_file()
+
+    # Cambiar a LAN (LA1): debe estar completamente vacío e independiente de NA1
+    st_lan = api.switch_region("LA1")
+    assert st_lan["region"] == "LA1"
+    assert len(api.list_reported_players()) == 0
+    assert (tmp_path / "data" / "LA1" / "reports.db").is_file()
+
+    # Reportar un jugador en LA1 y volver a NA1
+    api.submit_report(
+        {
+            "riot_id": "LANTroll#LAN",
+            "puuid": "p-lan-1",
+            "game_id": "LA1-1",
+            "team": "ALLY",
+            "champion": "Teemo",
+            "kda_text": "0/12/0",
+            "categories": ["AFK / Se queda farmeando sin ayudar"],
+            "severity": 2,
+        }
+    )
+    assert len(api.list_reported_players()) == 1
+    assert api.list_reported_players()[0]["riot_id"] == "LANTroll#LAN"
+
+    api.switch_region("NA1")
+    na_list = api.list_reported_players()
+    assert len(na_list) == 1
+    assert na_list[0]["riot_id"] == "NATroll#NA1"
+
+
+
+
+
 
 
 
