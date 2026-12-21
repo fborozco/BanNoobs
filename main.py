@@ -7,9 +7,12 @@ from ctypes import wintypes
 import sys
 from pathlib import Path
 
-import webview
-
-from bannoobs.engine import AppEngine, DesktopAPI, WINDOW_TITLE
+from bannoobs.autostart import (
+    MUTEX_MAIN_APP,
+    WATCHER_FLAG,
+    acquire_mutex,
+    run_lol_watcher,
+)
 
 
 def get_centered_geometry(pref_w: int = 1360, pref_h: int = 860) -> tuple[int, int, int, int]:
@@ -21,10 +24,9 @@ def get_centered_geometry(pref_w: int = 1360, pref_h: int = 860) -> tuple[int, i
         work_w = max(800, work.right - work.left)
         work_h = max(600, work.bottom - work.top)
     else:
-        screen = webview.screens[0] if webview.screens else None
         work_x, work_y = 0, 0
-        work_w = screen.width if screen else 1440
-        work_h = (screen.height - 48) if screen else 900
+        work_w = 1440
+        work_h = 852
 
     win_w = min(pref_w, work_w - 36)
     win_h = min(pref_h, work_h - 28)
@@ -46,6 +48,17 @@ def resolve_ui_index() -> Path:
 
 
 def main() -> None:
+    if WATCHER_FLAG in sys.argv[1:]:
+        run_lol_watcher()
+        return
+
+    mutex_handle, acquired = acquire_mutex(MUTEX_MAIN_APP)
+    if not acquired:
+        return
+
+    import webview
+    from bannoobs.engine import AppEngine, DesktopAPI, WINDOW_TITLE
+
     base_dir = resolve_base_dir()
     engine = AppEngine(base_dir=base_dir)
     api = DesktopAPI(engine)
@@ -77,7 +90,14 @@ def main() -> None:
 
     window.events.shown += _on_shown
     window.events.closed += _on_closed
-    webview.start(debug=False)
+    try:
+        webview.start(debug=False)
+    finally:
+        if mutex_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(mutex_handle)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

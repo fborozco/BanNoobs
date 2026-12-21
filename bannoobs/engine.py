@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime
+import json
 import os
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ from .alerts import (
     flash_window_by_title,
     play_repeat_offender_alert,
 )
+from .autostart import is_auto_launch_enabled, set_auto_launch_with_lol
 from .champions import get_champion_id_by_name
 from .db import BanNoobsDB, parse_rank_to_total_lp
 from .lcu import LocalLoLConnector
@@ -62,6 +64,7 @@ class AppEngine:
         self.base_dir = Path(base_dir)
         self.data_dir = self.base_dir / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._local_ext = self._load_local_extension()
         self._migrate_root_dbs_to_default_region(default_region)
 
         self._lock = threading.RLock()
@@ -78,6 +81,10 @@ class AppEngine:
         self.my_rank: str = ""
         self._last_rank_check: float = 0.0
         self._last_region_check: float = 0.0
+        self._last_feedback_check: float = 0.0
+        self._seen_feedback_ids: set[str] = set()
+        self._auto_sanction_seq: int = 0
+        self._auto_sanction_notice: dict[str, Any] | None = None
         self._match_start_lp: int | None = None
         self._pending_ally_bans: list[str] = []
         self._pending_enemy_bans: list[str] = []
@@ -196,6 +203,11 @@ class AppEngine:
             if rank_label:
                 with self._lock:
                     self.my_rank = rank_label
+
+        fb_interval = 2.5 if phase in ("None", "Lobby", "EndOfGame", "PreEndOfGame", "WaitingForStats") else 10.0
+        if connected and (time.time() - self._last_feedback_check > fb_interval):
+            self._last_feedback_check = time.time()
+            self._check_riot_feedback()
 
         if phase == "ChampSelect":
             cs_data = self.lcu.fetch_champ_select()
@@ -405,6 +417,7 @@ class AppEngine:
             loading_waiting = self.loading_waiting
             manual_view = self.manual_match_view
             update_info = dict(self.update_info)
+            auto_sanction_notice = dict(self._auto_sanction_notice) if self._auto_sanction_notice else None
 
         current_match = self.db.get_match(mid) if mid else None
         stats = self.db.get_dashboard_stats()
@@ -422,8 +435,96 @@ class AppEngine:
             "loading_waiting": loading_waiting,
             "manual_match_view": manual_view,
             "alert_banner": alert_banner,
+            "auto_sanction_notice": auto_sanction_notice,
             "stats": stats,
         }
+
+    def _load_local_extension(self) -> Any:
+        """Carga una extensión local opcional desde `data/local_ext/ext.py` si existe (ignorada por Git)."""
+        ext_path = self.data_dir / "local_ext" / "ext.py"
+        if not ext_path.is_file():
+            return None
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("bannoobs_local_ext", str(ext_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:
+            return None
+        return None
+
+    def get_local_extension_bundle(self) -> dict[str, Any] | None:
+        if self._local_ext and hasattr(self._local_ext, "get_ui_bundle"):
+            try:
+                return self._local_ext.get_ui_bundle(self)
+            except Exception:
+                return None
+        return None
+
+    def call_local_extension(self, action: str, payload: dict[str, Any] | None = None) -> Any:
+        if self._local_ext and hasattr(self._local_ext, "handle_action"):
+            try:
+                return self._local_ext.handle_action(self, str(action or ""), payload or {})
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return None
+
+    def _check_riot_feedback(self) -> None:
+        """Detecta popups de sanción de Riot (`/lol-player-behavior/v1/reporter-feedback`) y los registra."""
+        items = self.lcu.fetch_reporter_feedback()
+        if not items:
+            return
+        for fb in items:
+            fb_id = str(fb.get("feedback_id") or "")
+            if not fb_id or fb_id in self._seen_feedback_ids:
+                continue
+            self._seen_feedback_ids.add(fb_id)
+
+            res = self.db.apply_riot_sanction_feedback(
+                riot_id=str(fb.get("riot_id") or ""),
+                puuid=fb.get("puuid"),
+                reason=str(fb.get("reason") or "Sanción confirmada por Riot"),
+                transgression_id=str(fb.get("transgression_id") or fb_id),
+                raw_category=str(fb.get("raw_category") or ""),
+                did_report_offender=bool(fb.get("did_report_offender", True)),
+                sanctioned_at=str(fb.get("sanctioned_at") or ""),
+            )
+
+            if self._local_ext and hasattr(self._local_ext, "on_riot_feedback"):
+                try:
+                    self._local_ext.on_riot_feedback(
+                        self,
+                        {
+                            "detected_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "region": self.active_region,
+                            "feedback_id": fb_id,
+                            "riot_id": (res.get("player") or {}).get("riot_id") or fb.get("riot_id") or "",
+                            "puuid": fb.get("puuid") or "",
+                            "reason": fb.get("reason") or "",
+                            "raw_category": fb.get("raw_category") or "",
+                            "game_id": fb.get("game_id") or "",
+                            "applied": bool(res.get("applied")),
+                            "already_marked": bool(res.get("already_marked")),
+                            "anonymous": bool(res.get("anonymous")),
+                            "raw": fb.get("raw") or {},
+                        },
+                    )
+                except Exception:
+                    pass
+
+            if res.get("applied") and res.get("player"):
+                player = res["player"]
+                with self._lock:
+                    self._auto_sanction_seq += 1
+                    self._auto_sanction_notice = {
+                        "seq": self._auto_sanction_seq,
+                        "riot_id": player.get("riot_id") or str(fb.get("riot_id") or "Jugador"),
+                        "reason": str(fb.get("reason") or "Sanción confirmada por Riot"),
+                        "was_already_reported": bool(res.get("was_already_reported")),
+                    }
 
     def dismiss_alert_banner(self) -> bool:
         with self._lock:
@@ -463,6 +564,12 @@ class DesktopAPI:
 
     def get_lp_progression_stats(self) -> dict[str, Any]:
         return self._engine.db.get_lp_progression_stats(limit=30)
+
+    def get_local_extension_bundle(self) -> dict[str, Any] | None:
+        return self._engine.get_local_extension_bundle()
+
+    def call_local_extension(self, action: str, payload: dict[str, Any] | None = None) -> Any:
+        return self._engine.call_local_extension(action, payload)
 
     def get_champion_icons(self, names: list[str]) -> dict[str, str]:
         """Devuelve un mapa {nombre_campeon: data_url_png} usando caché local en data/champ_icons/ (100% offline)."""
@@ -637,10 +744,18 @@ class DesktopAPI:
         return self._engine.db.delete_incident(int(incident_id))
 
     def get_settings(self) -> dict[str, Any]:
-        return self._engine.db.get_settings()
+        settings = self._engine.db.get_settings()
+        settings["auto_launch_with_lol"] = is_auto_launch_enabled()
+        return settings
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
-        return self._engine.db.update_settings(updates)
+        clean_updates = dict(updates or {})
+        if "auto_launch_with_lol" in clean_updates:
+            res = set_auto_launch_with_lol(bool(clean_updates["auto_launch_with_lol"]))
+            clean_updates["auto_launch_with_lol"] = bool(res.get("enabled", False))
+        settings = self._engine.db.update_settings(clean_updates)
+        settings["auto_launch_with_lol"] = is_auto_launch_enabled()
+        return settings
 
     def open_data_folder(self) -> bool:
         folder = self._engine.data_dir

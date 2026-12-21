@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import json
+import re
 import ssl
 import urllib.error
 import urllib.request
@@ -576,13 +578,16 @@ class LocalLoLConnector:
                         assists = int(scores.get("assists") or 0)
                         cs = int(scores.get("creepScore") or 0)
 
-                    # Nunca emitir un jugador sin Riot ID real (evita filas 'Jugador')
-                    if not rid:
+                    # Nunca emitir un jugador sin Riot ID real NI PUUID (evita filas 'Jugador' vacías).
+                    # Si tiene PUUID pero no Riot ID (ej. Modo Streamer), se emite igual para cruzarlo
+                    # contra el PUUID guardado en reports.db / user.db desde pantalla de carga.
+                    if not rid and not puuid:
                         continue
 
-                    claimed_rids_in_team.add(rid.lower())
-                    if not is_me and my_riot_norm and rid.lower() == my_riot_norm:
-                        is_me = True
+                    if rid:
+                        claimed_rids_in_team.add(rid.lower())
+                        if not is_me and my_riot_norm and rid.lower() == my_riot_norm:
+                            is_me = True
 
                     participants.append(
                         {
@@ -767,3 +772,241 @@ class LocalLoLConnector:
             "win": my_win,
             "players": participants,
         }
+
+    @staticmethod
+    def _normalize_feedback_category(raw_cat: str) -> str:
+        """Traduce la categoría de sanción devuelta por Riot LCU a una etiqueta clara en español."""
+        val = (raw_cat or "").strip().upper()
+        if not val:
+            return "Sanción confirmada por Riot"
+        if "AFK" in val or "AWAY_FROM_KEYBOARD" in val or "LEAV" in val or "IDLE" in val or "INACT" in val or "ABANDON" in val:
+            return "AFK / Inactividad"
+        if "INTENTIONAL" in val or "INTING" in val or "FEEDING" in val or "MUERTE INTENCIONAL" in val:
+            return "Muerte intencional (Inting)"
+        if (
+            "VERBAL" in val
+            or "HATE" in val
+            or "HARASS" in val
+            or "CHAT" in val
+            or "TOXIC" in val
+            or "OFFENSIVE" in val
+            or "INAPPROPRIATE_TEXT" in val
+        ):
+            return "Abuso verbal / Toxicidad"
+        if (
+            "GRIEF" in val
+            or "ASSISTING" in val
+            or "SABOT" in val
+            or "TROLL" in val
+            or "NEGATIVE" in val
+            or "GAMEPLAY_VIOLATION" in val
+        ):
+            return "Sabotaje / Conducta antideportiva"
+        if "CHEAT" in val or "SCRIPT" in val or "THIRD" in val:
+            return "Trampas / Scripts"
+        return raw_cat.replace("_", " ").strip().capitalize()
+
+    @staticmethod
+    def _extract_riot_id_from_text(text: str) -> str:
+        """Respaldo: extrae 'Nombre #TAG' o 'Nombre#TAG' desde un mensaje de feedback si Riot no lo separa en campos."""
+        if not text:
+            return ""
+        m = re.search(r"([A-Za-z0-9ÁÉÍÓÚáéíóúñÑ._\- ]{2,24}?)\s*#\s*([A-Za-z0-9]{2,8})", text)
+        if m:
+            left = m.group(1).strip()
+            # Quitar prefijos comunes en español/inglés si se colaron antes del nombre
+            for prefix in ("sancionamos a ", "penalized ", "sanctioned ", "player ", "jugador "):
+                if prefix in left.lower():
+                    idx = left.lower().rfind(prefix)
+                    left = left[idx + len(prefix):].strip()
+            if left:
+                return f"{left}#{m.group(2).strip()}"
+        return ""
+
+    @staticmethod
+    def _coerce_feedback_items(raw: Any) -> list[dict[str, Any]]:
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+        if isinstance(raw, dict):
+            for key in ("items", "notifications", "feedback", "feedbacks", "data"):
+                val = raw.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+            if raw:
+                return [raw]
+        return []
+
+    def discover_feedback_endpoints(self) -> dict[str, Any]:
+        """Herramienta de diagnóstico local: lista endpoints LCU relacionados con feedback/sanciones."""
+        if not (self._creds or self.discover_lcu()):
+            return {"connected": False, "endpoints": [], "probes": {}}
+
+        probes: dict[str, Any] = {}
+        for ep in (
+            "/lol-remedy/v1/remedy-notifications",
+            "/lol-player-behavior/v2/reporter-feedback",
+            "/lol-player-behavior/v1/reporter-feedback",
+            "/lol-player-messaging/v1/notification",
+            "/player-notifications/v1/notifications",
+        ):
+            res = self._lcu_get(ep, timeout=1.5)
+            probes[ep] = res
+
+        found_eps: list[str] = []
+        help_data = self._lcu_get("/Help", timeout=2.5)
+        if isinstance(help_data, dict):
+            funcs = help_data.get("functions") or {}
+            for name in sorted(funcs.keys()):
+                low = name.lower()
+                if any(w in low for w in ("feedback", "behavior", "messaging", "notification", "sanction")):
+                    found_eps.append(name)
+
+        return {
+            "connected": True,
+            "endpoints": found_eps[:80],
+            "probes": probes,
+        }
+
+    def fetch_reporter_feedback(self) -> list[dict[str, Any]]:
+        """
+        Consulta pasivamente los endpoints de feedback de sanciones de Riot en LCU
+        sin llamar a DELETE para no interferir con el popup oficial del cliente.
+        """
+        if not (self._creds or self.discover_lcu()):
+            return []
+
+        candidate_endpoints = (
+            "/lol-remedy/v1/remedy-notifications",
+            "/lol-player-behavior/v2/reporter-feedback",
+            "/lol-player-behavior/v1/reporter-feedback",
+            "/lol-player-messaging/v1/notification",
+            "/player-notifications/v1/notifications",
+        )
+
+        parsed: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        for ep in candidate_endpoints:
+            raw_resp = self._lcu_get(ep, timeout=1.5)
+            raw_items = self._coerce_feedback_items(raw_resp)
+            for idx, item in enumerate(raw_items):
+                # Formato oficial 2025/2026: /lol-remedy/v1/remedy-notifications
+                # trae `message` como JSON string con `offenderPuuid`, `transgressionType`, `transgressionId`, `didReportOffender`
+                inner_msg: dict[str, Any] = {}
+                if isinstance(item.get("message"), str) and item["message"].strip().startswith("{"):
+                    try:
+                        decoded = json.loads(item["message"])
+                        if isinstance(decoded, dict):
+                            inner_msg = decoded
+                    except Exception:
+                        inner_msg = {}
+
+                # En endpoints genéricos de mensajería/notificaciones, filtrar solo los de feedback/sanción
+                if "reporter-feedback" not in ep and "remedy-notifications" not in ep:
+                    blob = json.dumps(item, ensure_ascii=False).lower()
+                    if not any(
+                        kw in blob
+                        for kw in (
+                            "feedback",
+                            "report",
+                            "penal",
+                            "sanction",
+                            "sancion",
+                            "offender",
+                            "sabot",
+                            "afk",
+                            "inactiv",
+                            "verbal",
+                            "chat",
+                        )
+                    ):
+                        continue
+
+                offender = item.get("offender") if isinstance(item.get("offender"), dict) else {}
+                account = item.get("account") if isinstance(item.get("account"), dict) else {}
+                reported = item.get("reportedPlayer") if isinstance(item.get("reportedPlayer"), dict) else {}
+
+                puuid = str(
+                    inner_msg.get("offenderPuuid")
+                    or item.get("offenderPuuid")
+                    or item.get("targetPuuid")
+                    or item.get("reportedPuuid")
+                    or item.get("puuid")
+                    or offender.get("puuid")
+                    or account.get("puuid")
+                    or reported.get("puuid")
+                    or ""
+                ).strip()
+
+                riot_id = (
+                    self._compose_riot_id(offender)
+                    or self._compose_riot_id(reported)
+                    or self._compose_riot_id(account)
+                    or self._compose_riot_id(item)
+                )
+                if not riot_id:
+                    for txt_key in ("offenderName", "targetName", "body", "message", "msg", "title"):
+                        val = item.get(txt_key)
+                        if isinstance(val, str) and "#" in val and not val.strip().startswith("{"):
+                            riot_id = self._extract_riot_id_from_text(val)
+                            if riot_id:
+                                break
+                if not riot_id and puuid:
+                    riot_id = self._lookup_riot_id_by_puuid(puuid)
+
+                raw_cat = str(
+                    inner_msg.get("transgressionType")
+                    or item.get("category")
+                    or item.get("offense")
+                    or item.get("reason")
+                    or item.get("punishmentType")
+                    or item.get("feedbackType")
+                    or item.get("type")
+                    or ""
+                ).strip()
+                if not raw_cat or raw_cat.upper() in ("REPORTER_FEEDBACK", "FEEDBACK", "NOTIFICATION", "INFO"):
+                    body_txt = str(item.get("body") or item.get("message") or item.get("msg") or "")
+                    if body_txt and not body_txt.strip().startswith("{"):
+                        raw_cat = body_txt
+                reason = self._normalize_feedback_category(raw_cat)
+
+                transgression_id = str(
+                    inner_msg.get("transgressionId")
+                    or item.get("mailId")
+                    or item.get("id")
+                    or item.get("feedbackId")
+                    or item.get("msgId")
+                    or item.get("key")
+                    or ""
+                ).strip()
+                fb_id = transgression_id or f"{ep}:{puuid or riot_id or idx}:{raw_cat}:{item.get('gameId') or ''}"
+                if fb_id in seen_ids:
+                    continue
+                seen_ids.add(fb_id)
+
+                did_report_offender = bool(inner_msg.get("didReportOffender", True))
+                sanctioned_at = ""
+                raw_created = item.get("createdAt")
+                if isinstance(raw_created, (int, float)) and raw_created > 0:
+                    try:
+                        sanctioned_at = datetime.fromtimestamp(float(raw_created) / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        sanctioned_at = ""
+
+                game_id = str(item.get("gameId") or item.get("matchId") or "").strip()
+                parsed.append(
+                    {
+                        "feedback_id": fb_id,
+                        "transgression_id": transgression_id,
+                        "did_report_offender": did_report_offender,
+                        "sanctioned_at": sanctioned_at,
+                        "source_endpoint": ep,
+                        "puuid": puuid or None,
+                        "riot_id": riot_id,
+                        "raw_category": raw_cat[:120],
+                        "reason": reason,
+                        "game_id": game_id,
+                        "raw": item,
+                    }
+                )
+        return parsed

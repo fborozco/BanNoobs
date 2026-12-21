@@ -634,6 +634,251 @@ def test_multi_server_isolation_na1_and_la1(tmp_path: Path) -> None:
     assert na_list[0]["riot_id"] == "NATroll#NA1"
 
 
+def test_apply_riot_sanction_feedback_and_category_mapping(tmp_path):
+    """La detección automática de sanciones marca jugadores en reports.db (reportados o no) y omite anónimos."""
+    from bannoobs.lcu import LocalLoLConnector
+
+    db = BanNoobsDB(tmp_path)
+    # 1) Jugador ya presente solo en user.db (no reportado aún)
+    db.upsert_player(riot_id="SilentAfk#NA1", puuid="p-afk-1")
+    res = db.apply_riot_sanction_feedback(
+        riot_id="SilentAfk#NA1",
+        puuid="p-afk-1",
+        reason=LocalLoLConnector._normalize_feedback_category("LEAVING_AFK"),
+        transgression_id="tid-afk-1",
+    )
+    assert res["applied"] is True
+    assert res["was_already_reported"] is False
+    assert res["player"]["riot_sanctioned"] is True
+    assert res["player"]["riot_sanction_count"] == 1
+    assert res["player"]["riot_sanction_reason"] == "AFK / Inactividad"
+
+    # 2) Repetir el mismo transgression_id no vuelve a aplicarlo
+    res_dup = db.apply_riot_sanction_feedback(
+        riot_id="SilentAfk#NA1",
+        puuid="p-afk-1",
+        reason="AFK / Inactividad",
+        transgression_id="tid-afk-1",
+    )
+    assert res_dup["applied"] is False
+    assert res_dup["already_marked"] is True
+    assert res_dup["player"]["riot_sanction_count"] == 1
+
+    # 3) Un transgression_id distinto (otro motivo) incrementa el contador y acumula motivos
+    res_second = db.apply_riot_sanction_feedback(
+        riot_id="SilentAfk#NA1",
+        puuid="p-afk-1",
+        reason="Sabotaje / Conducta antideportiva",
+        transgression_id="tid-grief-2",
+    )
+    assert res_second["applied"] is True
+    assert res_second["player"]["riot_sanction_count"] == 2
+    assert res_second["player"]["riot_sanction_reason"] == "AFK / Inactividad + Sabotaje / Conducta antideportiva"
+
+    # 4) Un tercer transgression_id distinto (mismo motivo AFK) suma 3 sin duplicar el texto
+    res_third = db.apply_riot_sanction_feedback(
+        riot_id="SilentAfk#NA1",
+        puuid="p-afk-1",
+        reason="AFK / Inactividad",
+        transgression_id="tid-afk-3",
+    )
+    assert res_third["applied"] is True
+    assert res_third["player"]["riot_sanction_count"] == 3
+    assert res_third["player"]["riot_sanction_reason"] == "AFK / Inactividad + Sabotaje / Conducta antideportiva"
+
+    # 3) Notificación anónima sin PUUID ni Riot ID real no crea basura
+    res_anon = db.apply_riot_sanction_feedback(riot_id="", puuid=None, reason="AFK / Inactividad")
+    assert res_anon["applied"] is False
+    assert res_anon["anonymous"] is True
+
+
+def test_fetch_reporter_feedback_parsing(monkeypatch):
+    """El lector LCU normaliza el payload de /lol-player-behavior/v1/reporter-feedback."""
+    from bannoobs.lcu import LocalLoLConnector
+
+    conn = LocalLoLConnector()
+    conn._creds = object()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        conn,
+        "_lcu_get",
+        lambda path, timeout=1.5: [
+            {
+                "id": "fb-99",
+                "offenderPuuid": "puuid-off-99",
+                "gameName": "ToxicGuy",
+                "tagLine": "NA1",
+                "category": "INTENTIONAL_FEEDING",
+                "gameId": 56999888,
+            }
+        ]
+        if path == "/lol-player-behavior/v1/reporter-feedback"
+        else None,
+    )
+    items = conn.fetch_reporter_feedback()
+    assert len(items) == 1
+    assert items[0]["feedback_id"] == "fb-99"
+    assert items[0]["puuid"] == "puuid-off-99"
+    assert items[0]["riot_id"] == "ToxicGuy#NA1"
+    assert items[0]["reason"] == "Muerte intencional (Inting)"
+    assert items[0]["game_id"] == "56999888"
+
+    # También debe parsear un dict singular de /lol-player-messaging/v1/notification con texto en español
+    monkeypatch.setattr(
+        conn,
+        "_lcu_get",
+        lambda path, timeout=1.5: {
+            "id": "msg-55",
+            "type": "REPORTER_FEEDBACK",
+            "body": "Gracias a tu reporte, sancionamos a PlayerOne #NA1, que participó en una de tus partidas recientes, por sabotear al equipo.",
+        }
+        if path == "/lol-player-messaging/v1/notification"
+        else None,
+    )
+    items2 = conn.fetch_reporter_feedback()
+    assert len(items2) == 1
+    assert items2[0]["riot_id"] == "PlayerOne#NA1"
+    assert items2[0]["reason"] == "Sabotaje / Conducta antideportiva"
+
+    # Formato oficial /lol-remedy/v1/remedy-notifications (JSON string dentro de message + offenderPuuid)
+    monkeypatch.setattr(conn, "_lookup_riot_id_by_puuid", lambda p: "PlayerTwo#NA1" if p == "puuid-zen" else "")
+    monkeypatch.setattr(
+        conn,
+        "_lcu_get",
+        lambda path, timeout=1.5: [
+            {
+                "mailId": "mail-remedy-1",
+                "state": "NEW",
+                "createdAt": 1797873342000,
+                "message": '{"offenderPuuid":"puuid-zen","transgressionType":"AWAY_FROM_KEYBOARD","transgressionId":"tr-1","didReportOffender":true}',
+            },
+            {
+                "mailId": "mail-remedy-2",
+                "state": "NEW",
+                "createdAt": 1797873343000,
+                "message": '{"offenderPuuid":"puuid-zen","transgressionType":"GAMEPLAY_VIOLATION","transgressionId":"tr-2","didReportOffender":true}',
+            },
+        ]
+        if path == "/lol-remedy/v1/remedy-notifications"
+        else None,
+    )
+    items3 = conn.fetch_reporter_feedback()
+    assert len(items3) == 2
+    assert items3[0]["feedback_id"] == "tr-1"
+    assert items3[0]["transgression_id"] == "tr-1"
+    assert items3[0]["puuid"] == "puuid-zen"
+    assert items3[0]["riot_id"] == "PlayerTwo#NA1"
+    assert items3[0]["reason"] == "AFK / Inactividad"
+    assert items3[1]["reason"] == "Sabotaje / Conducta antideportiva"
+
+
+def test_autostart_command_and_mutex():
+    """El módulo de inicio automático genera el comando --watch-lol y el mutex impide duplicados."""
+    import ctypes
+    from bannoobs.autostart import WATCHER_FLAG, acquire_mutex, build_watcher_registry_cmd, is_mutex_active
+
+    cmd = build_watcher_registry_cmd()
+    assert WATCHER_FLAG in cmd
+
+    test_mutex = "Local\\BanNoobsUnitTestMutex_9911"
+    h1, ok1 = acquire_mutex(test_mutex)
+    assert ok1 is True
+    assert is_mutex_active(test_mutex) is True
+    h2, ok2 = acquire_mutex(test_mutex)
+    assert ok2 is False
+    assert h2 is None
+    if h1:
+        ctypes.windll.kernel32.CloseHandle(h1)
+    assert is_mutex_active(test_mutex) is False
+
+
+def test_optional_local_extension_loader(tmp_path):
+    """Sin extensión local el cargador devuelve None; si existe data/local_ext/ext.py la carga."""
+    eng_clean = AppEngine(base_dir=tmp_path / "clean")
+    assert eng_clean.get_local_extension_bundle() is None
+    assert eng_clean.call_local_extension("ping", {}) is None
+
+    ext_dir = tmp_path / "with_ext" / "data" / "local_ext"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    (ext_dir / "ext.py").write_text(
+        "def get_ui_bundle(engine): return {'tab_id': 'demo', 'tab_label': 'Demo', 'panel_html': '', 'script_js': ''}\n"
+        "def handle_action(engine, action, payload): return {'ok': True, 'action': action}\n",
+        encoding="utf-8",
+    )
+    eng_ext = AppEngine(base_dir=tmp_path / "with_ext")
+    bundle = eng_ext.get_local_extension_bundle()
+    assert bundle is not None and bundle["tab_id"] == "demo"
+    assert eng_ext.call_local_extension("ping", {}) == {"ok": True, "action": "ping"}
+
+
+def test_streamer_mode_repeat_offender_detected_by_puuid_on_loading_screen(tmp_path):
+    """Un reincidente en Modo Streamer (sin Riot ID en carga, pero con PUUID) dispara alerta desde pantalla de carga."""
+    from bannoobs.lcu import LocalLoLConnector
+
+    db = BanNoobsDB(tmp_path)
+    # 1) Reportar previamente a StreamerPlayer#7137 con su PUUID
+    db.add_incident(
+        riot_id="StreamerPlayer#7137",
+        puuid="puuid-streamer-7137",
+        game_id="OLD-GAME-1",
+        team="ENEMY",
+        champion="Yasuo",
+        kda_text="1/10/2",
+        categories=["AFK / Se queda farmeando sin ayudar"],
+        severity=2,
+    )
+
+    # 2) Simular LCU session en pantalla de carga con Modo Streamer (sin nombre, solo PUUID)
+    conn = LocalLoLConnector()
+    conn._creds = object()  # type: ignore[assignment]
+    conn._current_summoner = {"puuid": "puuid-me", "riot_id": "TestUser#NA1"}
+    conn._dynamic_champions = {43: "Karma", 145: "Kai'Sa", 157: "Yasuo"}
+    conn.ensure_champion_map = lambda: None  # type: ignore[method-assign]
+    conn._lookup_riot_id_by_puuid = lambda puuid: ""  # type: ignore[method-assign]
+    conn._lcu_get = lambda path, timeout=1.5: (  # type: ignore[method-assign]
+        {
+            "gameData": {
+                "gameId": 5700190990,
+                "gameMode": "CLASSIC",
+                "queue": {"description": "Clasificatoria Solo/Dúo"},
+                "teamOne": [{"puuid": "puuid-me", "championId": 43, "riotId": "TestUser#NA1"}],
+                "teamTwo": [
+                    {"puuid": "puuid-streamer-7137", "championId": 145, "riotId": ""},
+                    {"puuid": "puuid-unknown-streamer", "championId": 157, "riotId": ""},
+                ],
+            }
+        }
+        if path == "/lol-gameflow/v1/session"
+        else None
+    )
+    conn._live_get = lambda path, timeout=1.5: (  # type: ignore[method-assign]
+        [
+            {"riotId": "TestUser#NA1", "summonerName": "TestUser", "team": "ORDER", "championName": "Karma"},
+            {"riotId": "#", "summonerName": "Kai'Sa", "team": "CHAOS", "championName": "Kai'Sa"},
+            {"riotId": "#", "summonerName": "Yasuo", "team": "CHAOS", "championName": "Yasuo"},
+        ]
+        if path == "/liveclientdata/playerlist"
+        else None
+    )
+
+    active = conn.fetch_active_match()
+    assert active is not None
+    match = db.save_or_update_match(
+        game_id=active["game_id"],
+        players_payload=active["players"],
+        phase_recorded="InProgress",
+    )
+
+    # Debe alertar al reincidente en Modo Streamer con su Riot ID real y NO crear 'Jugador' para el desconocido
+    assert len(match["enemy_alerts"]) == 1
+    assert match["enemy_alerts"][0]["riot_id"] == "StreamerPlayer#7137"
+    rids = [p["riot_id"] for p in match["participants"]]
+    assert "StreamerPlayer#7137" in rids
+    assert "Jugador" not in rids
+
+
+
+
+
 
 
 

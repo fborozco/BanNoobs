@@ -32,6 +32,7 @@ let appReady = false;
 let liveState = null;
 let lastKnownPhase = null;
 let lastKnownRegion = null;
+let lastAutoSanctionSeq = 0;
 let lastTopSig = "";
 let lastLiveSig = "";
 let updateBannerDismissed = false;
@@ -100,6 +101,16 @@ async function refreshLiveState(forceRender = false) {
       if (activeTab === "matches") loadMatchesHistoryTab();
       if (activeTab === "analytics") loadAnalyticsTab();
       if (activeTab === "matchups") loadMatchupsTab();
+    }
+
+    // Notificar automáticamente si BanNoobs leyó un popup de sanción de Riot
+    if (state.auto_sanction_notice && state.auto_sanction_notice.seq > lastAutoSanctionSeq) {
+      lastAutoSanctionSeq = state.auto_sanction_notice.seq;
+      showToast(
+        `⚖️ Sanción Riot detectada automáticamente: ${state.auto_sanction_notice.riot_id} (${state.auto_sanction_notice.reason})`
+      );
+      if (activeTab === "reported") loadReportedPlayersTab();
+      if (typeof window.__onLocalExtEvent === "function") window.__onLocalExtEvent("sanction_detected", state);
     }
 
     // Cambiar automáticamente a 'Partida Actual / Post-Partida' al entrar en ChampSelect, Pantalla de Carga o Fin de Partida
@@ -314,8 +325,9 @@ function renderLiveMatchTab(state) {
             p.previous_names && p.previous_names.length > 0
               ? ` · <strong>¡Se cambió el nombre!</strong> Antes era: <code>${escapeHtml(p.previous_names.join(", "))}</code>`
               : "";
+          const sCnt = Number(p.riot_sanction_count || 0) > 1 ? ` ×${p.riot_sanction_count}` : "";
           const sanctionTxt = p.riot_sanctioned
-            ? ` · <span class="badge-sanctioned">⚖️ SANCIONADO POR RIOT${p.riot_sanction_reason ? " (" + escapeHtml(p.riot_sanction_reason) + ")" : ""}</span>`
+            ? ` · <span class="badge-sanctioned">⚖️ SANCIONADO POR RIOT${sCnt}${p.riot_sanction_reason ? " (" + escapeHtml(p.riot_sanction_reason) + ")" : ""}</span>`
             : "";
           const cleanTxt =
             p.clean_encounters_after_last_report > 0 && p.last_clean_encounter
@@ -376,8 +388,9 @@ function renderParticipantRow(match, p) {
     badges.push(`<span class="badge-reported-now">REPORTADO AQUÍ</span>`);
   }
   if (p.riot_sanctioned) {
+    const sCnt = Number(p.riot_sanction_count || 0) > 1 ? ` (${p.riot_sanction_count})` : "";
     const rTxt = p.riot_sanction_reason ? `: ${escapeHtml(p.riot_sanction_reason)}` : "";
-    badges.push(`<span class="badge-sanctioned">⚖️ SANCIONADO RIOT${rTxt}</span>`);
+    badges.push(`<span class="badge-sanctioned">⚖️ SANCIONADO RIOT${sCnt}${rTxt}</span>`);
   }
   if (p.alert_muted && p.prior_incident_count > 0) {
     badges.push(`<span class="badge-muted">👁️ En observación</span>`);
@@ -767,8 +780,9 @@ function renderRepeatOffendersCard(allReportedPlayers) {
         .join(" · ");
       const safeName = escapeHtml(p.riot_id).replace(/'/g, "\\'");
       const needsEscalation = Number(p.incident_count || 0) >= 3 && !p.riot_sanctioned;
+      const sCntMini = Number(p.riot_sanction_count || 0) > 1 ? ` ×${p.riot_sanction_count}` : "";
       const sanctionMini = p.riot_sanctioned
-        ? `<span class="badge-sanctioned" style="margin-top:4px; display:inline-block;">⚖️ Sancionado por Riot${p.riot_sanction_reason ? " · " + escapeHtml(p.riot_sanction_reason) : ""}</span>`
+        ? `<span class="badge-sanctioned" style="margin-top:4px; display:inline-block;">⚖️ Sancionado por Riot${sCntMini}${p.riot_sanction_reason ? " · " + escapeHtml(p.riot_sanction_reason) : ""}</span>`
         : needsEscalation
         ? `<div style="margin-top:6px; display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">
              <span class="badge-escalate">🔥 Sin sanción · Listo para Soporte</span>
@@ -881,8 +895,9 @@ async function loadReportedPlayersTab() {
       const escalateBadge = needsEscalation
         ? `<span class="badge-escalate">🔥 3+ REPORTES SIN SANCIÓN — ENVIAR A SOPORTE</span>`
         : "";
+      const sCntCard = Number(p.riot_sanction_count || 0) > 1 ? ` (${p.riot_sanction_count})` : "";
       const sanctionBadge = p.riot_sanctioned
-        ? `<span class="badge-sanctioned">⚖️ SANCIONADO POR RIOT${p.riot_sanction_reason ? " (" + escapeHtml(p.riot_sanction_reason) + ")" : ""}</span>`
+        ? `<span class="badge-sanctioned">⚖️ SANCIONADO POR RIOT${sCntCard}${p.riot_sanction_reason ? " (" + escapeHtml(p.riot_sanction_reason) + ")" : ""}</span>`
         : "";
       const mutedBadge = p.alert_muted
         ? `<span class="badge-muted">🔇 En observación (alerta silenciada)</span>`
@@ -1642,15 +1657,53 @@ async function loadSettingsTab() {
   document.getElementById("chkSoundAlert").checked = Boolean(s.sound_alert);
   document.getElementById("chkFlashWindow").checked = Boolean(s.flash_window);
   document.getElementById("chkAlertEnemy").checked = Boolean(s.alert_enemy_reported);
+  const autoChk = document.getElementById("chkAutoLaunchLoL");
+  if (autoChk) autoChk.checked = Boolean(s.auto_launch_with_lol);
 }
 
 async function saveSettingsFromChecks() {
-  await window.pywebview.api.update_settings({
+  const autoChk = document.getElementById("chkAutoLaunchLoL");
+  const updated = await window.pywebview.api.update_settings({
     sound_alert: document.getElementById("chkSoundAlert").checked,
     flash_window: document.getElementById("chkFlashWindow").checked,
     alert_enemy_reported: document.getElementById("chkAlertEnemy").checked,
+    auto_launch_with_lol: autoChk ? autoChk.checked : false,
   });
+  if (autoChk && updated) {
+    autoChk.checked = Boolean(updated.auto_launch_with_lol);
+  }
   showToast("⚙️ Ajustes guardados");
+}
+
+async function initLocalExtension() {
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_local_extension_bundle) return;
+  try {
+    const bundle = await window.pywebview.api.get_local_extension_bundle();
+    if (!bundle || !bundle.tab_id) return;
+    const nav = document.querySelector(".tabs");
+    const main = document.querySelector(".content-area");
+    if (!nav || !main) return;
+
+    const btn = document.createElement("button");
+    btn.className = "tab";
+    btn.setAttribute("data-tab", bundle.tab_id);
+    btn.textContent = bundle.tab_label || bundle.tab_id;
+    btn.addEventListener("click", () => switchTab(bundle.tab_id));
+    nav.appendChild(btn);
+
+    const sec = document.createElement("section");
+    sec.id = `tab-${bundle.tab_id}`;
+    sec.className = "tab-panel";
+    sec.innerHTML = bundle.panel_html || "";
+    main.appendChild(sec);
+
+    if (bundle.script_js) {
+      const fn = new Function(bundle.script_js);
+      fn();
+    }
+  } catch (err) {
+    console.error("Local ext init error:", err);
+  }
 }
 
 function switchTab(tabName, opts = {}) {
@@ -1669,6 +1722,7 @@ function switchTab(tabName, opts = {}) {
   if (tabName === "analytics") loadAnalyticsTab();
   if (tabName === "matchups") loadMatchupsTab();
   if (tabName === "settings") loadSettingsTab();
+  if (typeof window.__onLocalExtTab === "function") window.__onLocalExtTab(tabName);
 }
 
 /* -------------------- INICIALIZACIÓN DE EVENTOS -------------------- */
@@ -1763,8 +1817,9 @@ function bindEvents() {
     await refreshLiveState();
   });
 
-  ["chkSoundAlert", "chkFlashWindow", "chkAlertEnemy"].forEach((id) => {
-    document.getElementById(id).addEventListener("change", saveSettingsFromChecks);
+  ["chkSoundAlert", "chkFlashWindow", "chkAlertEnemy", "chkAutoLaunchLoL"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", saveSettingsFromChecks);
   });
 
   document.querySelectorAll("#analyticsMetricToggle .metric-btn").forEach((btn) => {
@@ -1836,6 +1891,7 @@ function bootApp() {
   if (appReady) return;
   appReady = true;
   bindEvents();
+  initLocalExtension();
   loadReportedPlayersTab();
   refreshLiveState(true);
   setInterval(() => {

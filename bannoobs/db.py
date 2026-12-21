@@ -114,6 +114,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "sound_alert": True,
     "flash_window": True,
     "alert_enemy_reported": True,
+    "auto_launch_with_lol": False,
 }
 
 
@@ -215,6 +216,18 @@ class BanNoobsDB:
                     is_demo INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_rep_incidents_player ON incidents(player_id);
+
+                CREATE TABLE IF NOT EXISTS riot_sanctions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    player_id INTEGER NOT NULL REFERENCES reported_players(id) ON DELETE CASCADE,
+                    transgression_id TEXT UNIQUE NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    raw_category TEXT NOT NULL DEFAULT '',
+                    did_report_offender INTEGER NOT NULL DEFAULT 1,
+                    sanctioned_at TEXT NOT NULL DEFAULT '',
+                    detected_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_rep_sanctions_player ON riot_sanctions(player_id);
                 """
             )
             rep_init.commit()
@@ -603,6 +616,8 @@ class BanNoobsDB:
             merged_s_at = tgt["riot_sanctioned_at"] or src["riot_sanctioned_at"]
             merged_muted = int(bool(tgt["alert_muted"]) or bool(src["alert_muted"]))
             conn.execute("UPDATE rep.incidents SET player_id = ? WHERE player_id = ?", (target_id, source_id))
+            conn.execute("UPDATE OR IGNORE rep.riot_sanctions SET player_id = ? WHERE player_id = ?", (target_id, source_id))
+            conn.execute("DELETE FROM rep.riot_sanctions WHERE player_id = ?", (source_id,))
             conn.execute(
                 """
                 UPDATE rep.reported_players
@@ -802,6 +817,27 @@ class BanNoobsDB:
             d["categories"] = json.loads(d["categories"] or "[]")
             parsed_incidents.append(d)
 
+        sanction_rows = conn.execute(
+            """
+            SELECT transgression_id, reason, raw_category, did_report_offender, sanctioned_at, detected_at
+            FROM rep.riot_sanctions
+            WHERE player_id = ?
+            ORDER BY sanctioned_at DESC, id DESC
+            """,
+            (rep_player_id,),
+        ).fetchall()
+        sanctions = [
+            {
+                "transgression_id": str(sr["transgression_id"]),
+                "reason": str(sr["reason"] or ""),
+                "raw_category": str(sr["raw_category"] or ""),
+                "did_report_offender": bool(sr["did_report_offender"]),
+                "sanctioned_at": str(sr["sanctioned_at"] or ""),
+                "detected_at": str(sr["detected_at"] or ""),
+            }
+            for sr in sanction_rows
+        ]
+
         user_pids = self._find_user_player_ids_conn(conn, puuid=row["puuid"], riot_id=row["riot_id"])
         enc_info = self._enrich_with_encounters_conn(conn, user_pids, parsed_incidents)
 
@@ -811,7 +847,10 @@ class BanNoobsDB:
         player_dict["incidents"] = parsed_incidents
         player_dict.update(enc_info)
         player_dict["is_reported"] = len(parsed_incidents) > 0 or player_dict["watch_status"] == "reported"
-        player_dict["riot_sanctioned"] = bool(player_dict.get("riot_sanctioned", 0))
+        is_sanctioned = bool(player_dict.get("riot_sanctioned", 0)) or len(sanctions) > 0
+        player_dict["riot_sanctioned"] = is_sanctioned
+        player_dict["riot_sanction_count"] = max(len(sanctions), 1 if is_sanctioned else 0)
+        player_dict["riot_sanctions"] = sanctions
         player_dict["riot_sanction_reason"] = str(player_dict.get("riot_sanction_reason") or "")
         player_dict["riot_sanctioned_at"] = str(player_dict.get("riot_sanctioned_at") or "")
         player_dict["alert_muted"] = bool(player_dict.get("alert_muted", 0))
@@ -841,6 +880,8 @@ class BanNoobsDB:
         player_dict.update(enc_info)
         player_dict["is_reported"] = False
         player_dict["riot_sanctioned"] = False
+        player_dict["riot_sanction_count"] = 0
+        player_dict["riot_sanctions"] = []
         player_dict["riot_sanction_reason"] = ""
         player_dict["riot_sanctioned_at"] = ""
         player_dict["alert_muted"] = False
@@ -976,6 +1017,8 @@ class BanNoobsDB:
             rep_id = self._ensure_rep_player_for_id_conn(conn, int(player_id))
             if rep_id is None:
                 return {}
+            if not sanctioned:
+                conn.execute("DELETE FROM rep.riot_sanctions WHERE player_id = ?", (rep_id,))
             conn.execute(
                 """
                 UPDATE rep.reported_players
@@ -985,6 +1028,118 @@ class BanNoobsDB:
                 (int(bool(sanctioned)), clean_reason, sanctioned_at, ts, rep_id),
             )
             return self._get_rep_player_enriched_conn(conn, rep_id)
+
+    def apply_riot_sanction_feedback(
+        self,
+        riot_id: str = "",
+        puuid: str | None = None,
+        reason: str = "Sanción confirmada por Riot",
+        transgression_id: str = "",
+        raw_category: str = "",
+        did_report_offender: bool = True,
+        sanctioned_at: str = "",
+    ) -> dict[str, Any]:
+        """
+        Registra automáticamente una sanción detectada de Riot deduplicando por `transgression_id` único
+        y acumulando motivos distintos sin sobrescribir sanciones previas.
+        """
+        clean_puuid = puuid.strip() if puuid and puuid.strip() else None
+        clean_riot = (riot_id or "").strip()
+        if not clean_puuid and is_placeholder_riot_id(clean_riot):
+            return {"applied": False, "anonymous": True}
+
+        ts = now_iso()
+        clean_reason = (reason or "Sanción confirmada por Riot").strip()
+        clean_tid = (transgression_id or "").strip()
+        eff_sanctioned_at = (sanctioned_at or ts).strip()
+
+        with self._lock, self._connect() as conn:
+            existing_rep = self._find_rep_player_conn(conn, puuid=clean_puuid, riot_id=clean_riot)
+            was_already_reported = existing_rep is not None
+            if existing_rep is not None:
+                rep_id = int(existing_rep["id"])
+            else:
+                user_ids = self._find_user_player_ids_conn(conn, puuid=clean_puuid, riot_id=clean_riot)
+                if user_ids:
+                    rep_id = self._ensure_rep_player_for_id_conn(conn, user_ids[0])
+                else:
+                    rep_id = self._upsert_table_player_conn(
+                        conn,
+                        table="rep.reported_players",
+                        riot_id=clean_riot or "Jugador",
+                        puuid=clean_puuid,
+                        default_watch_status="neutral",
+                    )
+
+            if rep_id is None:
+                return {"applied": False, "anonymous": True}
+
+            dedup_key = clean_tid or f"legacy:{rep_id}:{clean_reason.lower()}"
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO rep.riot_sanctions (
+                    player_id, transgression_id, reason, raw_category,
+                    did_report_offender, sanctioned_at, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rep_id,
+                    dedup_key,
+                    clean_reason,
+                    (raw_category or "").strip(),
+                    int(bool(did_report_offender)),
+                    eff_sanctioned_at,
+                    ts,
+                ),
+            )
+            if cur.rowcount == 0:
+                return {
+                    "applied": False,
+                    "already_marked": True,
+                    "was_already_reported": was_already_reported,
+                    "player": self._get_rep_player_enriched_conn(conn, rep_id),
+                }
+
+            # Acumular motivos distintos sin perder sanciones anteriores
+            row_now = conn.execute(
+                "SELECT riot_sanction_reason, riot_sanctioned_at FROM rep.reported_players WHERE id = ?",
+                (rep_id,),
+            ).fetchone()
+            existing_reasons: list[str] = []
+            if row_now and row_now["riot_sanction_reason"]:
+                for part in str(row_now["riot_sanction_reason"]).split(" + "):
+                    p_clean = part.strip()
+                    if p_clean and p_clean not in existing_reasons:
+                        existing_reasons.append(p_clean)
+            for srow in conn.execute(
+                "SELECT reason FROM rep.riot_sanctions WHERE player_id = ? ORDER BY id ASC",
+                (rep_id,),
+            ).fetchall():
+                r_clean = str(srow["reason"] or "").strip()
+                if r_clean and r_clean not in existing_reasons:
+                    existing_reasons.append(r_clean)
+            if clean_reason and clean_reason not in existing_reasons:
+                existing_reasons.append(clean_reason)
+            combined_reason = " + ".join(existing_reasons) if existing_reasons else clean_reason
+
+            conn.execute(
+                """
+                UPDATE rep.reported_players
+                SET riot_sanctioned = 1,
+                    riot_sanction_reason = ?,
+                    riot_sanctioned_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (combined_reason, eff_sanctioned_at, ts, rep_id),
+            )
+            player = self._get_rep_player_enriched_conn(conn, rep_id)
+            return {
+                "applied": True,
+                "already_marked": False,
+                "was_already_reported": was_already_reported,
+                "player": player,
+            }
 
     def set_player_alert_muted(self, player_id: int, muted: bool) -> dict[str, Any]:
         """Activa o desactiva el silencio de alerta exclusivamente en `reports.db`."""
@@ -1182,24 +1337,40 @@ class BanNoobsDB:
             enriched_participants = []
             for p in players_payload:
                 raw_rid = (p.get("riot_id") or p.get("summoner_name") or "").strip()
-                if is_placeholder_riot_id(raw_rid) and not p.get("puuid"):
-                    continue
+                p_puuid = (p.get("puuid") or "").strip() or None
+                if is_placeholder_riot_id(raw_rid):
+                    if not p_puuid:
+                        continue
+                    # Modo Streamer: si ya conocemos este PUUID en reports.db o user.db,
+                    # resolvemos su Riot ID real para disparar la alerta desde pantalla de carga.
+                    known_rep = self._find_rep_player_conn(conn, puuid=p_puuid, riot_id="")
+                    known_usr = conn.execute("SELECT riot_id FROM players WHERE puuid = ?", (p_puuid,)).fetchone()
+                    resolved_known = ""
+                    if known_rep is not None and not is_placeholder_riot_id(known_rep["riot_id"]):
+                        resolved_known = str(known_rep["riot_id"])
+                    elif known_usr is not None and not is_placeholder_riot_id(known_usr["riot_id"]):
+                        resolved_known = str(known_usr["riot_id"])
+                    if resolved_known:
+                        raw_rid = resolved_known
+                    elif phase_recorded != "EndOfGame":
+                        # Jugador nuevo en Modo Streamer sin historial previo: esperar a EndOfGame
+                        continue
                 user_pid = self._upsert_table_player_conn(
                     conn,
                     table="players",
                     riot_id=raw_rid,
-                    puuid=p.get("puuid"),
+                    puuid=p_puuid,
                     summoner_name=p.get("summoner_name", ""),
                     is_demo=is_demo,
                 )
                 # Si este jugador ya está en reports.db, actualizar su Riot ID / alias si cambió de nombre
-                existing_rep = self._find_rep_player_conn(conn, puuid=p.get("puuid"), riot_id=raw_rid)
+                existing_rep = self._find_rep_player_conn(conn, puuid=p_puuid, riot_id=raw_rid)
                 if existing_rep is not None:
                     self._upsert_table_player_conn(
                         conn,
                         table="rep.reported_players",
                         riot_id=raw_rid,
-                        puuid=p.get("puuid") or existing_rep["puuid"],
+                        puuid=p_puuid or existing_rep["puuid"],
                         summoner_name=p.get("summoner_name", ""),
                         is_demo=is_demo,
                     )
@@ -1297,6 +1468,7 @@ class BanNoobsDB:
                     "reported_in_this_match": reported_in_this_match,
                     "is_repeat_offender": len(prior_incidents) > 0,
                     "riot_sanctioned": p_info.get("riot_sanctioned", False),
+                    "riot_sanction_count": p_info.get("riot_sanction_count", 0),
                     "riot_sanction_reason": p_info.get("riot_sanction_reason", ""),
                     "riot_sanctioned_at": p_info.get("riot_sanctioned_at", ""),
                     "alert_muted": p_info.get("alert_muted", False),
