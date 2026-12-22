@@ -22,6 +22,7 @@ from .alerts import (
 from .autostart import is_auto_launch_enabled, set_auto_launch_with_lol
 from .champions import get_champion_id_by_name
 from .db import BanNoobsDB, parse_rank_to_total_lp
+from .firebase_sync import FirebaseSyncClient
 from .lcu import LocalLoLConnector
 from .updater import check_for_updates, download_and_schedule_replace
 
@@ -71,6 +72,7 @@ class AppEngine:
         self._dbs: dict[str, BanNoobsDB] = {}
         self.active_region: str = default_region
         self.db: BanNoobsDB = self._get_or_open_db(default_region)
+        self.firebase = FirebaseSyncClient(self.data_dir)
         self.lcu = LocalLoLConnector()
 
         self._stop_event = threading.Event()
@@ -141,6 +143,7 @@ class AppEngine:
                 self._last_rank_check = 0.0
                 if not self.client_connected:
                     self.my_rank = ""
+        self._trigger_async_cloud_pull()
         return self.get_live_state()
 
     def start(self) -> None:
@@ -150,6 +153,29 @@ class AppEngine:
         self._thread = threading.Thread(target=self._poll_loop, name="BanNoobsMonitor", daemon=True)
         self._thread.start()
         threading.Thread(target=self._background_update_check, name="BanNoobsUpdater", daemon=True).start()
+        self._trigger_async_cloud_pull()
+
+    def _trigger_async_cloud_pull(self) -> None:
+        if not self.firebase.is_signed_in():
+            return
+        reg = self.active_region
+        db = self.db
+        threading.Thread(
+            target=lambda: self.firebase.pull_region_to_local(reg, db),
+            name=f"BanNoobsCloudPull-{reg}",
+            daemon=True,
+        ).start()
+
+    def _trigger_async_cloud_push_player(self, player: dict[str, Any] | None) -> None:
+        if not player or not self.firebase.is_signed_in():
+            return
+        reg = self.active_region
+        snap = dict(player)
+        threading.Thread(
+            target=lambda: self.firebase.push_player(reg, snap),
+            name=f"BanNoobsCloudPush-{reg}",
+            daemon=True,
+        ).start()
 
     def _background_update_check(self) -> None:
         info = check_for_updates(__version__)
@@ -517,6 +543,7 @@ class AppEngine:
 
             if res.get("applied") and res.get("player"):
                 player = res["player"]
+                self._trigger_async_cloud_push_player(player)
                 with self._lock:
                     self._auto_sanction_seq += 1
                     self._auto_sanction_notice = {
@@ -635,6 +662,7 @@ class DesktopAPI:
             categories=list(payload.get("categories") or []),
             severity=int(payload.get("severity") or 2),
         )
+        self._engine._trigger_async_cloud_push_player(res["player"])
         return {
             "ok": True,
             "incident_id": res["incident_id"],
@@ -642,7 +670,37 @@ class DesktopAPI:
         }
 
     def set_player_riot_sanction(self, player_id: int, sanctioned: bool, reason: str = "") -> dict[str, Any]:
-        return self._engine.db.set_player_riot_sanction(int(player_id), bool(sanctioned), str(reason or ""))
+        player = self._engine.db.set_player_riot_sanction(int(player_id), bool(sanctioned), str(reason or ""))
+        if sanctioned and player:
+            self._engine._trigger_async_cloud_push_player(player)
+        return player
+
+    def get_firebase_status(self) -> dict[str, Any]:
+        return self._engine.firebase.get_status()
+
+    def firebase_sign_in(self, email: str, password: str) -> dict[str, Any]:
+        res = self._engine.firebase.sign_in(str(email or ""), str(password or ""))
+        if res.get("ok"):
+            self._engine._trigger_async_cloud_pull()
+        return res
+
+    def firebase_sign_out(self) -> dict[str, Any]:
+        return self._engine.firebase.sign_out()
+
+    def firebase_sync_now(self) -> dict[str, Any]:
+        if not self._engine.firebase.is_signed_in():
+            return {"ok": False, "error": "Inicia sesión primero en Firebase."}
+        reg = self._engine.active_region
+        db = self._engine.db
+        pull_res = self._engine.firebase.pull_region_to_local(reg, db)
+        if not pull_res.get("ok"):
+            return pull_res
+        return pull_res
+
+    def firebase_push_all_local(self) -> dict[str, Any]:
+        if not self._engine.firebase.is_signed_in():
+            return {"ok": False, "error": "Inicia sesión primero en Firebase."}
+        return self._engine.firebase.push_all_local_to_cloud(self._engine.active_region, self._engine.db)
 
     def set_player_alert_muted(self, player_id: int, muted: bool) -> dict[str, Any]:
         return self._engine.db.set_player_alert_muted(int(player_id), bool(muted))

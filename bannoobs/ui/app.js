@@ -1652,6 +1652,33 @@ async function loadMatchupsTab() {
 
 /* -------------------- AJUSTES -------------------- */
 
+async function loadFirebaseSettingsUi() {
+  const card = document.getElementById("firebaseSyncCard");
+  if (!card || !window.pywebview || !window.pywebview.api || !window.pywebview.api.get_firebase_status) return;
+  const st = await window.pywebview.api.get_firebase_status();
+  if (!st || !st.configured) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  const outBox = document.getElementById("fbSignedOutBox");
+  const inBox = document.getElementById("fbSignedInBox");
+  if (st.signed_in) {
+    outBox.classList.add("hidden");
+    inBox.classList.remove("hidden");
+    document.getElementById("fbUserEmailBadge").textContent = `👤 ${st.email}`;
+    document.getElementById("fbUserRoleBadge").textContent = st.role || "member";
+    document.getElementById("fbLastSyncLabel").textContent = st.last_sync_at
+      ? `Última sincronización: ${st.last_sync_at}`
+      : st.last_sync_error
+        ? `⚠️ ${st.last_sync_error}`
+        : "Conectado";
+  } else {
+    outBox.classList.remove("hidden");
+    inBox.classList.add("hidden");
+  }
+}
+
 async function loadSettingsTab() {
   const s = await window.pywebview.api.get_settings();
   document.getElementById("chkSoundAlert").checked = Boolean(s.sound_alert);
@@ -1659,6 +1686,7 @@ async function loadSettingsTab() {
   document.getElementById("chkAlertEnemy").checked = Boolean(s.alert_enemy_reported);
   const autoChk = document.getElementById("chkAutoLaunchLoL");
   if (autoChk) autoChk.checked = Boolean(s.auto_launch_with_lol);
+  await loadFirebaseSettingsUi();
 }
 
 async function saveSettingsFromChecks() {
@@ -1885,6 +1913,73 @@ function bindEvents() {
   document.getElementById("btnOpenDataFolder").addEventListener("click", () => {
     window.pywebview.api.open_data_folder();
   });
+
+  const btnFbIn = document.getElementById("btnFbSignIn");
+  if (btnFbIn) {
+    btnFbIn.addEventListener("click", async () => {
+      const email = (document.getElementById("inputFbEmail")?.value || "").trim();
+      const pass = document.getElementById("inputFbPassword")?.value || "";
+      if (!email || !pass) {
+        showToast("⚠️ Ingresa tu correo y contraseña");
+        return;
+      }
+      btnFbIn.disabled = true;
+      btnFbIn.textContent = "⏳ Conectando...";
+      const res = await window.pywebview.api.firebase_sign_in(email, pass);
+      btnFbIn.disabled = false;
+      btnFbIn.textContent = "🔐 Iniciar sesión y sincronizar";
+      if (res && res.ok) {
+        document.getElementById("inputFbPassword").value = "";
+        showToast("☁️ Sesión iniciada en Firebase");
+        await loadFirebaseSettingsUi();
+        await loadReportedPlayersTab();
+      } else {
+        showToast(`⚠️ ${(res && res.error) || "No se pudo iniciar sesión"}`);
+      }
+    });
+  }
+
+  const btnFbOut = document.getElementById("btnFbSignOut");
+  if (btnFbOut) {
+    btnFbOut.addEventListener("click", async () => {
+      await window.pywebview.api.firebase_sign_out();
+      showToast("🚪 Sesión cerrada (modo 100% local)");
+      await loadFirebaseSettingsUi();
+    });
+  }
+
+  const btnFbSync = document.getElementById("btnFbSyncNow");
+  if (btnFbSync) {
+    btnFbSync.addEventListener("click", async () => {
+      btnFbSync.disabled = true;
+      const res = await window.pywebview.api.firebase_sync_now();
+      btnFbSync.disabled = false;
+      if (res && res.ok) {
+        showToast(`☁️ Sincronizado ${res.region}: +${res.new_incidents} incidentes, +${res.new_sanctions} sanciones`);
+        await loadFirebaseSettingsUi();
+        await loadReportedPlayersTab();
+      } else {
+        showToast(`⚠️ ${(res && res.error) || "Error al sincronizar"}`);
+      }
+    });
+  }
+
+  const btnFbPush = document.getElementById("btnFbPushAll");
+  if (btnFbPush) {
+    btnFbPush.addEventListener("click", async () => {
+      btnFbPush.disabled = true;
+      btnFbPush.textContent = "⏳ Subiendo...";
+      const res = await window.pywebview.api.firebase_push_all_local();
+      btnFbPush.disabled = false;
+      btnFbPush.textContent = "⬆️ Subir mis reportes locales";
+      if (res && res.ok) {
+        showToast(`⬆️ ${res.pushed_players} jugador(es) de ${res.region} subidos a Firebase`);
+        await loadFirebaseSettingsUi();
+      } else {
+        showToast(`⚠️ ${(res && res.error) || "Error al subir reportes"}`);
+      }
+    });
+  }
 }
 
 function bootApp() {

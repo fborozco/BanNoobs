@@ -477,6 +477,41 @@
               <button id="btnOpenDataFolder" class="btn btn-secondary">📂 Abrir carpeta de base de datos local</button>
             </div>
           </div>
+
+          <!-- SINCRONIZACIÓN OPCIONAL CON FIREBASE (solo visible si existe data/firebase/firebase_config.json) -->
+          <div id="firebaseSyncCard" class="settings-card hidden">
+            <h3>☁️ Sincronización en la Nube (Grupo Privado)</h3>
+            <p class="muted-small" style="margin-bottom:10px;">
+              Sincroniza tus reportes (`reports.db`) por servidor con tu grupo privado en Firebase. Tu historial personal (`user.db`) permanece 100% local.
+            </p>
+
+            <div id="fbSignedOutBox">
+              <div class="form-row-2" style="margin-bottom:10px;">
+                <div class="form-group">
+                  <label>Correo autorizado</label>
+                  <input type="email" id="inputFbEmail" placeholder="tu@correo.com" />
+                </div>
+                <div class="form-group">
+                  <label>Contraseña</label>
+                  <input type="password" id="inputFbPassword" placeholder="••••••••" />
+                </div>
+              </div>
+              <button id="btnFbSignIn" class="btn btn-gold">🔐 Iniciar sesión y sincronizar</button>
+            </div>
+
+            <div id="fbSignedInBox" class="hidden">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                <span class="tag tag-blue" id="fbUserEmailBadge">—</span>
+                <span class="tag tag-outline" id="fbUserRoleBadge">member</span>
+                <span class="muted-small" id="fbLastSyncLabel">Sin sincronizar aún</span>
+              </div>
+              <div class="settings-actions" style="display:flex; gap:10px; flex-wrap:wrap;">
+                <button id="btnFbSyncNow" class="btn btn-gold">🔄 Descargar reportes del grupo</button>
+                <button id="btnFbPushAll" class="btn btn-outline-gold">⬆️ Subir mis reportes locales</button>
+                <button id="btnFbSignOut" class="btn btn-secondary">🚪 Cerrar sesión</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </main>

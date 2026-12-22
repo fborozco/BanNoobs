@@ -876,6 +876,27 @@ def test_streamer_mode_repeat_offender_detected_by_puuid_on_loading_screen(tmp_p
     assert "Jugador" not in rids
 
 
+def test_firebase_sync_offline_default_and_value_codec(tmp_path):
+    """Por defecto viene listo para iniciar sesión pero sin sesión activa (100% local hasta login); el codec preserva tipos."""
+    from bannoobs.firebase_sync import FirebaseSyncClient, _from_fs_value, _to_fs_value
+
+    client = FirebaseSyncClient(tmp_path)
+    st = client.get_status()
+    assert st["configured"] is True
+    assert st["signed_in"] is False
+
+    sample = {
+        "riot_id": "Test#NA1",
+        "severity": 3,
+        "sanctioned": True,
+        "tags": ["Inting", "AFK"],
+    }
+    encoded = _to_fs_value(sample)
+    decoded = _from_fs_value(encoded)
+    assert decoded == sample
+
+
+
 
 
 
