@@ -796,6 +796,123 @@ class BanNoobsDB:
             "last_clean_encounter": last_clean_encounter,
         }
 
+    def _compute_prior_playstyle_conn(
+        self,
+        conn: sqlite3.Connection,
+        user_pids: list[int],
+        exclude_match_id: int,
+        exclude_game_id: str = "",
+    ) -> dict[str, Any]:
+        """Calcula promedios y etiquetas de desempeño de un jugador en partidas ANTERIORES contigo (user.db)."""
+        empty = {
+            "prior_match_count": 0,
+            "ally_prior_count": 0,
+            "enemy_prior_count": 0,
+            "avg_kills": 0.0,
+            "avg_deaths": 0.0,
+            "avg_assists": 0.0,
+            "avg_cs": 0.0,
+            "avg_damage": 0,
+            "kda_summary": "",
+            "tags": [],
+            "last_match": None,
+        }
+        if not user_pids:
+            return empty
+
+        ph = ",".join("?" for _ in user_pids)
+        rows = conn.execute(
+            f"""
+            SELECT m.id AS match_id, m.game_id, m.started_at, m.phase_recorded, m.duration_sec,
+                   mp.team, mp.champion, mp.kills, mp.deaths, mp.assists, mp.cs, mp.damage_dealt
+            FROM match_players mp
+            JOIN matches m ON m.id = mp.match_id
+            WHERE mp.player_id IN ({ph}) AND mp.is_me = 0
+            ORDER BY m.id DESC
+            """,
+            tuple(user_pids),
+        ).fetchall()
+
+        valid_rows = []
+        for r in rows:
+            if int(r["match_id"]) == int(exclude_match_id):
+                continue
+            if exclude_game_id and str(r["game_id"] or "") == str(exclude_game_id):
+                continue
+            dur = int(r["duration_sec"] or 0)
+            if r["phase_recorded"] == "EndOfGame" and 0 < dur < 240:
+                continue  # Ignorar remakes
+            valid_rows.append(r)
+
+        if not valid_rows:
+            return empty
+
+        stats_rows = [
+            r
+            for r in valid_rows
+            if r["phase_recorded"] == "EndOfGame"
+            or int(r["kills"] or 0) > 0
+            or int(r["deaths"] or 0) > 0
+            or int(r["assists"] or 0) > 0
+        ]
+        ally_cnt = sum(1 for r in valid_rows if r["team"] == "ALLY")
+        enemy_cnt = sum(1 for r in valid_rows if r["team"] != "ALLY")
+
+        last_r = stats_rows[0] if stats_rows else valid_rows[0]
+        last_match = {
+            "date": str(last_r["started_at"] or "")[:10],
+            "team": str(last_r["team"] or "ALLY"),
+            "champion": str(last_r["champion"] or ""),
+            "kda_text": f"{int(last_r['kills'] or 0)}/{int(last_r['deaths'] or 0)}/{int(last_r['assists'] or 0)}",
+        }
+
+        if not stats_rows:
+            return {
+                **empty,
+                "prior_match_count": len(valid_rows),
+                "ally_prior_count": ally_cnt,
+                "enemy_prior_count": enemy_cnt,
+                "tags": [{"label": "👋 Jugador conocido", "tone": "neutral"}],
+                "last_match": last_match,
+            }
+
+        n = len(stats_rows)
+        avg_k = round(sum(int(r["kills"] or 0) for r in stats_rows) / n, 1)
+        avg_d = round(sum(int(r["deaths"] or 0) for r in stats_rows) / n, 1)
+        avg_a = round(sum(int(r["assists"] or 0) for r in stats_rows) / n, 1)
+        avg_cs = round(sum(int(r["cs"] or 0) for r in stats_rows) / n, 1)
+        avg_dmg = int(round(sum(int(r["damage_dealt"] or 0) for r in stats_rows) / n))
+
+        tags: list[dict[str, str]] = []
+        if avg_k >= 8.0 or (avg_k >= 6.5 and avg_k >= max(1.0, avg_d) * 1.4):
+            tags.append({"label": "🗡️ Asesino / Carry", "tone": "good"})
+        if avg_a >= 11.0:
+            tags.append({"label": "🤝 Ayuda mucho", "tone": "info"})
+        if avg_d <= 3.5 and (avg_k + avg_a) >= 5.0:
+            tags.append({"label": "🛡️ Seguro / Muere poco", "tone": "good"})
+        if avg_d >= 8.5:
+            tags.append({"label": "💀 Muere mucho", "tone": "warn"})
+        if avg_dmg >= 28000:
+            tags.append({"label": "🔥 Alto daño", "tone": "good"})
+        if avg_cs >= 190:
+            tags.append({"label": "🌾 Buen farmeo", "tone": "info"})
+        if not tags:
+            tags.append({"label": "⚖️ Desempeño equilibrado", "tone": "neutral"})
+
+        return {
+            "prior_match_count": len(valid_rows),
+            "ally_prior_count": ally_cnt,
+            "enemy_prior_count": enemy_cnt,
+            "avg_kills": avg_k,
+            "avg_deaths": avg_d,
+            "avg_assists": avg_a,
+            "avg_cs": avg_cs,
+            "avg_damage": avg_dmg,
+            "kda_summary": f"{avg_k:g}/{avg_d:g}/{avg_a:g}",
+            "tags": tags[:3],
+            "last_match": last_match,
+        }
+
     def _get_rep_player_enriched_conn(self, conn: sqlite3.Connection, rep_player_id: int) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM rep.reported_players WHERE id = ?", (rep_player_id,)).fetchone()
         if not row:
@@ -897,6 +1014,31 @@ class BanNoobsDB:
                 return self._get_rep_player_enriched_conn(conn, int(player_id))
             return self._get_user_player_enriched_conn(conn, int(player_id))
 
+    def find_reported_player(self, puuid: str | None = None, riot_id: str = "") -> dict[str, Any] | None:
+        """Busca un jugador en `reports.db` por PUUID o `riot_id_norm` (100% Unicode-safe)."""
+        with self._lock, self._connect() as conn:
+            row = self._find_rep_player_conn(conn, puuid=puuid, riot_id=riot_id)
+            if row is None:
+                return None
+            return self._get_rep_player_enriched_conn(conn, int(row["id"]))
+
+    def deduplicate_same_match_incidents(self) -> int:
+        """Elimina incidentes duplicados del mismo jugador en el mismo `game_id`, conservando el original."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM rep.incidents
+                WHERE game_id != ''
+                  AND id NOT IN (
+                      SELECT MIN(id)
+                      FROM rep.incidents
+                      WHERE game_id != ''
+                      GROUP BY player_id, game_id
+                  )
+                """
+            )
+            return int(cur.rowcount or 0)
+
     def list_reported_players(self, search: str = "") -> list[dict[str, Any]]:
         """Lista todos los jugadores reportados / sancionados desde `reports.db`."""
         q = f"%{search.strip().lower()}%" if search.strip() else "%"
@@ -908,7 +1050,8 @@ class BanNoobsDB:
                 LEFT JOIN rep.incidents i ON i.player_id = p.id
                 WHERE (i.id IS NOT NULL OR p.watch_status IN ('reported', 'watch') OR p.riot_sanctioned = 1)
                   AND (
-                      LOWER(p.riot_id) LIKE ?
+                      p.riot_id_norm LIKE ?
+                      OR LOWER(p.riot_id) LIKE ?
                       OR LOWER(p.previous_names) LIKE ?
                       OR LOWER(p.notes) LIKE ?
                       OR LOWER(COALESCE(i.details, '')) LIKE ?
@@ -916,7 +1059,7 @@ class BanNoobsDB:
                   )
                 ORDER BY p.updated_at DESC
                 """,
-                (q, q, q, q, q),
+                (q, q, q, q, q, q),
             ).fetchall()
             result = [self._get_rep_player_enriched_conn(conn, int(r["id"])) for r in rows]
         result.sort(
@@ -1443,6 +1586,7 @@ class BanNoobsDB:
             participants = []
             ally_alerts = []
             enemy_alerts = []
+            familiar_players = []
             for mp in mp_rows:
                 p_info = self._get_user_player_enriched_conn(conn, int(mp["player_id"]))
                 reported_in_this_match = any(
@@ -1453,6 +1597,35 @@ class BanNoobsDB:
                     inc for inc in p_info.get("incidents", [])
                     if inc.get("match_id") != match_id and not (match_dict.get("game_id") and inc.get("game_id") == match_dict["game_id"])
                 ]
+                if mp["is_me"]:
+                    prior_playstyle = {
+                        "prior_match_count": 0,
+                        "ally_prior_count": 0,
+                        "enemy_prior_count": 0,
+                        "avg_kills": 0.0,
+                        "avg_deaths": 0.0,
+                        "avg_assists": 0.0,
+                        "avg_cs": 0.0,
+                        "avg_damage": 0,
+                        "kda_summary": "",
+                        "tags": [],
+                        "last_match": None,
+                    }
+                else:
+                    user_pids = self._find_user_player_ids_conn(
+                        conn,
+                        puuid=p_info.get("puuid"),
+                        riot_id=p_info.get("riot_id"),
+                    )
+                    if int(mp["player_id"]) not in user_pids:
+                        user_pids.append(int(mp["player_id"]))
+                    prior_playstyle = self._compute_prior_playstyle_conn(
+                        conn,
+                        user_pids=user_pids,
+                        exclude_match_id=match_id,
+                        exclude_game_id=str(match_dict.get("game_id") or ""),
+                    )
+
                 merged = {
                     **dict(mp),
                     "riot_id": p_info.get("riot_id", ""),
@@ -1474,6 +1647,7 @@ class BanNoobsDB:
                     "alert_muted": p_info.get("alert_muted", False),
                     "clean_encounters_after_last_report": p_info.get("clean_encounters_after_last_report", 0),
                     "last_clean_encounter": p_info.get("last_clean_encounter"),
+                    "prior_playstyle": prior_playstyle,
                 }
                 participants.append(merged)
                 if not mp["is_me"] and len(prior_incidents) > 0:
@@ -1481,10 +1655,13 @@ class BanNoobsDB:
                         ally_alerts.append(merged)
                     else:
                         enemy_alerts.append(merged)
+                elif not mp["is_me"] and prior_playstyle["prior_match_count"] > 0:
+                    familiar_players.append(merged)
 
             match_dict["participants"] = participants
             match_dict["ally_alerts"] = ally_alerts
             match_dict["enemy_alerts"] = enemy_alerts
+            match_dict["familiar_players"] = familiar_players
             return match_dict
 
     def list_matches(self, limit: int = 40) -> list[dict[str, Any]]:

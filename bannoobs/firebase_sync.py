@@ -427,20 +427,36 @@ class FirebaseSyncClient:
                 continue
             synced_players += 1
 
-            # 1) Descargar incidentes y fusionar solo los que no existan localmente (por game_id + categorías)
+            # 1) Descargar incidentes y fusionar solo los que no existan localmente (búsqueda Unicode-safe por PUUID/riot_id_norm)
             ic_code, ic_data = self._fs_get(f"servers/{reg}/reported_players/{doc_id}/incidents", page_size=50)
             if ic_code == 200:
-                existing_list = db.list_reported_players(search=riot_id)
+                existing_player = db.find_reported_player(puuid=puuid, riot_id=riot_id)
                 existing_gids: set[str] = set()
-                for ep in existing_list:
-                    if (puuid and ep.get("puuid") == puuid) or (ep.get("riot_id", "").lower() == riot_id.lower()):
-                        for inc in ep.get("incidents") or []:
-                            if inc.get("game_id"):
-                                existing_gids.add(str(inc["game_id"]))
+                existing_manual_sigs: set[tuple[str, str, str]] = set()
+                if existing_player:
+                    for inc in existing_player.get("incidents") or []:
+                        if inc.get("game_id"):
+                            existing_gids.add(str(inc["game_id"]))
+                        else:
+                            existing_manual_sigs.add(
+                                (
+                                    str(inc.get("champion") or "").lower(),
+                                    str(inc.get("kda_text") or "").lower(),
+                                    ",".join(sorted(inc.get("categories") or [])),
+                                )
+                            )
                 for idoc in ic_data.get("documents") or []:
                     inc = _doc_to_dict(idoc)
                     gid = str(inc.get("game_id") or "")
                     if gid and gid in existing_gids:
+                        continue
+                    cats = list(inc.get("categories") or ["Conducta antideportiva"])
+                    manual_sig = (
+                        str(inc.get("champion") or "").lower(),
+                        str(inc.get("kda_text") or "").lower(),
+                        ",".join(sorted(cats)),
+                    )
+                    if not gid and manual_sig in existing_manual_sigs:
                         continue
                     try:
                         db.add_incident(
@@ -450,11 +466,13 @@ class FirebaseSyncClient:
                             team=str(inc.get("team") or "ALLY"),
                             champion=str(inc.get("champion") or ""),
                             kda_text=str(inc.get("kda_text") or ""),
-                            categories=list(inc.get("categories") or ["Conducta antideportiva"]),
+                            categories=cats,
                             severity=int(inc.get("severity") or 2),
                         )
                         if gid:
                             existing_gids.add(gid)
+                        else:
+                            existing_manual_sigs.add(manual_sig)
                         synced_incidents += 1
                     except Exception:
                         pass

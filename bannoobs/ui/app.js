@@ -306,53 +306,116 @@ function renderLiveMatchTab(state) {
     ...(match.ally_alerts || []).map((p) => ({ ...p, spotKind: "ALLY" })),
     ...(match.enemy_alerts || []).map((p) => ({ ...p, spotKind: "ENEMY" })),
   ];
+  const familiars = (match.familiar_players || []).slice();
 
-  // FASE 2 (Pantalla de Carga / En Partida): mostrar SOLAMENTE jugadores reportados anteriormente / reincidentes
+  function renderPlaystyleTagsHtml(ps) {
+    if (!ps || !ps.tags || ps.tags.length === 0) return "";
+    return ps.tags
+      .map((t) => `<span class="playstyle-pill tone-${escapeHtml(t.tone || "neutral")}">${escapeHtml(t.label)}</span>`)
+      .join(" ");
+  }
+
+  // FASE 2 (Pantalla de Carga / En Partida): mostrar reincidentes + jugadores conocidos de partidas anteriores
   if (!isEog) {
     teamsGrid.classList.add("hidden");
-    if (spots.length === 0) {
+    if (spots.length === 0 && familiars.length === 0) {
       spotContainer.classList.add("hidden");
       spotContainer.innerHTML = "";
       loadingCleanNotice.classList.remove("hidden");
     } else {
       loadingCleanNotice.classList.add("hidden");
       spotContainer.classList.remove("hidden");
-      spotContainer.innerHTML = spots
-        .map((p) => {
-          const lastInc = (p.prior_incidents || [])[0] || {};
-          const cats = (lastInc.categories || []).join(", ");
-          const aliasTxt =
-            p.previous_names && p.previous_names.length > 0
-              ? ` · <strong>¡Se cambió el nombre!</strong> Antes era: <code>${escapeHtml(p.previous_names.join(", "))}</code>`
-              : "";
-          const sCnt = Number(p.riot_sanction_count || 0) > 1 ? ` ×${p.riot_sanction_count}` : "";
-          const sanctionTxt = p.riot_sanctioned
-            ? ` · <span class="badge-sanctioned">⚖️ SANCIONADO POR RIOT${sCnt}${p.riot_sanction_reason ? " (" + escapeHtml(p.riot_sanction_reason) + ")" : ""}</span>`
-            : "";
-          const cleanTxt =
-            p.clean_encounters_after_last_report > 0 && p.last_clean_encounter
-              ? ` · <span class="badge-clean">🟢 Último encuentro limpio: ${escapeHtml(p.last_clean_encounter.champion)} ${escapeHtml(p.last_clean_encounter.kda_text)}</span>`
-              : "";
-          const mutedTxt = p.alert_muted
-            ? ` · <span class="badge-muted">👁️ En observación</span>`
-            : "";
-          return `
-            <div class="spotlight-card ${p.spotKind === "ENEMY" ? "enemy-spot" : ""}">
-              <div>
-                <div class="spotlight-title">
-                  ${p.spotKind === "ALLY" ? "🚨 ¡CUIDADO EN TU EQUIPO!" : "⚠️ En equipo rival:"}
-                  ${escapeHtml(p.riot_id)} (${escapeHtml(p.champion)}) — ${p.prior_incident_count} reporte(s) previo(s)
+      const partsHtml = [];
+
+      if (spots.length === 0) {
+        partsHtml.push(`
+          <div class="clean-mini-strip">
+            ✅ <strong>Sin jugadores reportados en esta partida</strong> — pero ya has jugado antes con ${familiars.length} jugador(es) abajo:
+          </div>
+        `);
+      }
+
+      if (spots.length > 0) {
+        partsHtml.push(
+          spots
+            .map((p) => {
+              const lastInc = (p.prior_incidents || [])[0] || {};
+              const cats = (lastInc.categories || []).join(", ");
+              const aliasTxt =
+                p.previous_names && p.previous_names.length > 0
+                  ? ` · <strong>¡Se cambió el nombre!</strong> Antes era: <code>${escapeHtml(p.previous_names.join(", "))}</code>`
+                  : "";
+              const sCnt = Number(p.riot_sanction_count || 0) > 1 ? ` ×${p.riot_sanction_count}` : "";
+              const sanctionTxt = p.riot_sanctioned
+                ? ` · <span class="badge-sanctioned">⚖️ SANCIONADO POR RIOT${sCnt}${p.riot_sanction_reason ? " (" + escapeHtml(p.riot_sanction_reason) + ")" : ""}</span>`
+                : "";
+              const cleanTxt =
+                p.clean_encounters_after_last_report > 0 && p.last_clean_encounter
+                  ? ` · <span class="badge-clean">🟢 Último encuentro limpio: ${escapeHtml(p.last_clean_encounter.champion)} ${escapeHtml(p.last_clean_encounter.kda_text)}</span>`
+                  : "";
+              const mutedTxt = p.alert_muted
+                ? ` · <span class="badge-muted">👁️ En observación</span>`
+                : "";
+              const ps = p.prior_playstyle;
+              const psTags = ps && ps.prior_match_count > 0 ? `<div class="playstyle-row">${renderPlaystyleTagsHtml(ps)} <span class="muted-small">Prom. previo: <strong>${escapeHtml(ps.kda_summary || "—")}</strong></span></div>` : "";
+              return `
+                <div class="spotlight-card ${p.spotKind === "ENEMY" ? "enemy-spot" : ""}">
+                  <div>
+                    <div class="spotlight-title">
+                      ${p.spotKind === "ALLY" ? "🚨 ¡CUIDADO EN TU EQUIPO!" : "⚠️ En equipo rival:"}
+                      ${escapeHtml(p.riot_id)} (${escapeHtml(p.champion)}) — ${p.prior_incident_count} reporte(s) previo(s)
+                    </div>
+                    <div class="spotlight-sub">
+                      Último antecedente (${escapeHtml((lastInc.created_at || "").slice(0, 10))}, ${escapeHtml(lastInc.champion || "Campeón")} ${escapeHtml(lastInc.kda_text || "")}):
+                      <strong>${escapeHtml(cats)}</strong>${lastInc.details ? " — “" + escapeHtml(lastInc.details) + "”" : ""}
+                      ${aliasTxt}${sanctionTxt}${cleanTxt}${mutedTxt}
+                    </div>
+                    ${psTags}
+                  </div>
                 </div>
-                <div class="spotlight-sub">
-                  Último antecedente (${escapeHtml((lastInc.created_at || "").slice(0, 10))}, ${escapeHtml(lastInc.champion || "Campeón")} ${escapeHtml(lastInc.kda_text || "")}):
-                  <strong>${escapeHtml(cats)}</strong>${lastInc.details ? " — “" + escapeHtml(lastInc.details) + "”" : ""}
-                  ${aliasTxt}${sanctionTxt}${cleanTxt}${mutedTxt}
+              `;
+            })
+            .join("")
+        );
+      }
+
+      if (familiars.length > 0) {
+        partsHtml.push(`<div class="familiar-section-title">👋 Jugadores conocidos de partidas anteriores (${familiars.length})</div>`);
+        partsHtml.push(
+          familiars
+            .map((p) => {
+              const ps = p.prior_playstyle || {};
+              const lm = ps.last_match;
+              const isAlly = p.team === "ALLY";
+              const teamBadge = isAlly
+                ? `<span class="tag tag-blue">🟦 En tu equipo</span>`
+                : `<span class="tag tag-loss">🟥 En equipo rival</span>`;
+              const lastTxt = lm
+                ? `Última vez (${escapeHtml(lm.date)}): <strong>${escapeHtml(lm.champion)}</strong> (${escapeHtml(lm.kda_text)})`
+                : "";
+              return `
+                <div class="spotlight-card familiar-spot ${isAlly ? "familiar-ally" : "familiar-enemy"}">
+                  <div style="width:100%;">
+                    <div class="spotlight-title" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                      ${teamBadge}
+                      <span>${escapeHtml(p.riot_id)} (${escapeHtml(p.champion)})</span>
+                      <span class="tag tag-outline">${ps.prior_match_count || 1} partida(s) previa(s)</span>
+                    </div>
+                    <div class="playstyle-row" style="margin-top:6px;">
+                      ${renderPlaystyleTagsHtml(ps)}
+                      ${ps.kda_summary ? `<span class="muted-small">Prom. K/D/A: <strong>${escapeHtml(ps.kda_summary)}</strong></span>` : ""}
+                      ${ps.avg_damage ? `<span class="muted-small">· Daño prom: <strong>${(ps.avg_damage / 1000).toFixed(1)}k</strong></span>` : ""}
+                    </div>
+                    ${lastTxt ? `<div class="spotlight-sub" style="margin-top:4px;">${lastTxt}</div>` : ""}
+                  </div>
                 </div>
-              </div>
-            </div>
-          `;
-        })
-        .join("");
+              `;
+            })
+            .join("")
+        );
+      }
+
+      spotContainer.innerHTML = partsHtml.join("");
     }
     return;
   }
@@ -399,6 +462,16 @@ function renderParticipantRow(match, p) {
   }
   if (p.previous_names && p.previous_names.length > 0) {
     badges.push(`<span class="badge-alias" title="Nombres anteriores: ${escapeHtml(p.previous_names.join(", "))}">Alias previo: ${escapeHtml(p.previous_names[p.previous_names.length - 1])}</span>`);
+  }
+  const ps = p.prior_playstyle;
+  if (!p.is_me && ps && ps.prior_match_count > 0) {
+    const titleTip = ps.kda_summary
+      ? `Partidas previas contigo: ${ps.prior_match_count} · Prom. K/D/A: ${ps.kda_summary}`
+      : `Partidas previas contigo: ${ps.prior_match_count}`;
+    badges.push(`<span class="badge-familiar" title="${escapeHtml(titleTip)}">👋 Conocido (${ps.prior_match_count}p)</span>`);
+    (ps.tags || []).slice(0, 2).forEach((t) => {
+      badges.push(`<span class="playstyle-pill tone-${escapeHtml(t.tone || "neutral")}" title="${escapeHtml(titleTip)}">${escapeHtml(t.label)}</span>`);
+    });
   }
 
   const actionBtn = p.is_me

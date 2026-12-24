@@ -896,6 +896,68 @@ def test_firebase_sync_offline_default_and_value_codec(tmp_path):
     assert decoded == sample
 
 
+def test_familiar_unreported_players_and_playstyle_tags(tmp_path):
+    """Jugadores no reportados de partidas previas aparecen en familiar_players con etiquetas según sus estadísticas."""
+    db = BanNoobsDB(tmp_path)
+    # Partida 1 (pasada): 3 jugadores con estilos muy distintos, ninguno reportado
+    db.save_or_update_match(
+        game_id="HIST-1",
+        phase_recorded="EndOfGame",
+        duration_sec=1900,
+        players_payload=[
+            {"puuid": "p-me", "riot_id": "Me#NA1", "team": "ALLY", "is_me": True, "champion": "Karma", "kills": 5, "deaths": 2, "assists": 10},
+            {"puuid": "p-carry", "riot_id": "KillerCarry#NA1", "team": "ALLY", "is_me": False, "champion": "Jinx", "kills": 14, "deaths": 2, "assists": 7, "cs": 230, "damage_dealt": 38000},
+            {"puuid": "p-sup", "riot_id": "HelperSup#NA1", "team": "ALLY", "is_me": False, "champion": "Nami", "kills": 1, "deaths": 3, "assists": 21, "cs": 25, "damage_dealt": 9000},
+            {"puuid": "p-feeder", "riot_id": "DiesALot#NA1", "team": "ENEMY", "is_me": False, "champion": "Yasuo", "kills": 3, "deaths": 12, "assists": 2, "cs": 140, "damage_dealt": 12000},
+        ],
+    )
+
+    # Partida 2 (nueva, en pantalla de carga): volvemos a cruzarnos con los 3
+    m2 = db.save_or_update_match(
+        game_id="LIVE-2",
+        phase_recorded="InProgress",
+        players_payload=[
+            {"puuid": "p-me", "riot_id": "Me#NA1", "team": "ALLY", "is_me": True, "champion": "Karma"},
+            {"puuid": "p-carry", "riot_id": "KillerCarry#NA1", "team": "ENEMY", "is_me": False, "champion": "Caitlyn"},
+            {"puuid": "p-sup", "riot_id": "HelperSup#NA1", "team": "ALLY", "is_me": False, "champion": "Lulu"},
+            {"puuid": "p-feeder", "riot_id": "DiesALot#NA1", "team": "ALLY", "is_me": False, "champion": "Yone"},
+        ],
+    )
+
+    assert len(m2["ally_alerts"]) == 0
+    assert len(m2["enemy_alerts"]) == 0
+    fams = {p["riot_id"]: p["prior_playstyle"] for p in m2["familiar_players"]}
+    assert set(fams.keys()) == {"KillerCarry#NA1", "HelperSup#NA1", "DiesALot#NA1"}
+
+    carry_labels = [t["label"] for t in fams["KillerCarry#NA1"]["tags"]]
+    sup_labels = [t["label"] for t in fams["HelperSup#NA1"]["tags"]]
+    feeder_labels = [t["label"] for t in fams["DiesALot#NA1"]["tags"]]
+
+    assert any("Asesino" in lbl for lbl in carry_labels)
+    assert any("Ayuda" in lbl for lbl in sup_labels)
+    assert any("Muere mucho" in lbl for lbl in feeder_labels)
+
+
+def test_unicode_riot_id_lookup_and_incident_dedup(tmp_path):
+    """Nombres con caracteres no-ASCII (ej. griego) se encuentran por riot_id_norm y no duplican incidentes por game_id."""
+    db = BanNoobsDB(tmp_path)
+    rid = "Κόψτε τους όλους#H20"
+    db.add_incident(riot_id=rid, puuid="p-greek-1", game_id="5699989187", categories=["Muerte intencional (Inting)"])
+    db.add_incident(riot_id=rid, puuid="p-greek-1", game_id="5699989187", categories=["Muerte intencional (Inting)"])
+
+    found = db.find_reported_player(puuid="p-greek-1", riot_id=rid)
+    assert found is not None
+    assert found["riot_id"] == rid
+    assert len(db.list_reported_players(search=rid)) == 1
+
+    removed = db.deduplicate_same_match_incidents()
+    assert removed == 1
+    after = db.find_reported_player(puuid="p-greek-1")
+    assert after is not None and after["incident_count"] == 1
+
+
+
+
 
 
 
