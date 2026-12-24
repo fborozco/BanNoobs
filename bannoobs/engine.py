@@ -84,6 +84,8 @@ class AppEngine:
         self._last_rank_check: float = 0.0
         self._last_region_check: float = 0.0
         self._last_feedback_check: float = 0.0
+        self._last_cloud_pull_ts: float = 0.0
+        self._cloud_pull_in_flight: bool = False
         self._seen_feedback_ids: set[str] = set()
         self._auto_sanction_seq: int = 0
         self._auto_sanction_notice: dict[str, Any] | None = None
@@ -143,7 +145,7 @@ class AppEngine:
                 self._last_rank_check = 0.0
                 if not self.client_connected:
                     self.my_rank = ""
-        self._trigger_async_cloud_pull()
+        self._trigger_async_cloud_pull(min_interval_sec=0.0)
         return self.get_live_state()
 
     def start(self) -> None:
@@ -153,18 +155,30 @@ class AppEngine:
         self._thread = threading.Thread(target=self._poll_loop, name="BanNoobsMonitor", daemon=True)
         self._thread.start()
         threading.Thread(target=self._background_update_check, name="BanNoobsUpdater", daemon=True).start()
-        self._trigger_async_cloud_pull()
+        self._trigger_async_cloud_pull(min_interval_sec=0.0)
 
-    def _trigger_async_cloud_pull(self) -> None:
+    def _trigger_async_cloud_pull(self, min_interval_sec: float = 0.0) -> None:
         if not self.firebase.is_signed_in():
             return
-        reg = self.active_region
-        db = self.db
-        threading.Thread(
-            target=lambda: self.firebase.pull_region_to_local(reg, db),
-            name=f"BanNoobsCloudPull-{reg}",
-            daemon=True,
-        ).start()
+        now = time.time()
+        with self._lock:
+            if self._cloud_pull_in_flight:
+                return
+            if min_interval_sec > 0 and (now - self._last_cloud_pull_ts) < min_interval_sec:
+                return
+            self._cloud_pull_in_flight = True
+            self._last_cloud_pull_ts = now
+            reg = self.active_region
+            db = self.db
+
+        def _worker() -> None:
+            try:
+                self.firebase.pull_region_to_local(reg, db)
+            finally:
+                with self._lock:
+                    self._cloud_pull_in_flight = False
+
+        threading.Thread(target=_worker, name=f"BanNoobsCloudPull-{reg}", daemon=True).start()
 
     def _trigger_async_cloud_push_player(self, player: dict[str, Any] | None) -> None:
         if not player or not self.firebase.is_signed_in():
@@ -234,6 +248,15 @@ class AppEngine:
         if connected and (time.time() - self._last_feedback_check > fb_interval):
             self._last_feedback_check = time.time()
             self._check_riot_feedback()
+
+        # Sincronización automática en segundo plano con Firebase:
+        # - Al entrar en Selección de Campeones (máx. cada 2 min) para tener reportes frescos antes de la pantalla de carga
+        # - Periódicamente cada 10 min mientras estás en menú/lobby
+        if self.firebase.is_signed_in():
+            if phase == "ChampSelect" and prev_phase != "ChampSelect":
+                self._trigger_async_cloud_pull(min_interval_sec=120.0)
+            elif phase in ("None", "Lobby", "Matchmaking", "EndOfGame"):
+                self._trigger_async_cloud_pull(min_interval_sec=600.0)
 
         if phase == "ChampSelect":
             cs_data = self.lcu.fetch_champ_select()
